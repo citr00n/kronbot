@@ -67,6 +67,46 @@ async def test_service_releases_lock_and_books_new_queue_items(tmp_path):
     assert len(calls) == before
 
 
+async def test_write_limit_does_not_stop_schedule_refresh(tmp_path):
+    clock = {"wall": 1900000000, "mono": 100.0}
+    stamp = datetime.fromtimestamp(clock["wall"] + 86400, timezone.utc).isoformat()
+    calls = []
+
+    def handler(request):
+        calls.append((clock["wall"], request.method, request.url.path))
+        if request.url.path.endswith("/sign/schedule"):
+            return httpx.Response(200, json={"error_code": 0, "result": [
+                {"lessons": [lesson(1, stamp, 1)]}
+            ]})
+        if request.url.path.endswith("/personal/calendar"):
+            return httpx.Response(200, json={"error_code": 0, "result": []})
+        return httpx.Response(200, json={"error_code": 0, "result": {
+            "free_attempts": 1, "can_sign_in": True
+        }})
+
+    directory = tmp_path / "state"
+    with StateStore(directory) as store:
+        store.data["session"] = session(clock["wall"])
+        store.data["queues"]["owner"] = [{"lesson_id": 1, "section_name": "Секция",
+                                          "starts_at": stamp, "status": "waiting",
+                                          "refusal_code": None}]
+        store.data["sport_write_times"] = [clock["wall"]] * 60
+        store.save()
+    runner = BackgroundRunner(directory, now=lambda: clock["wall"],
+                              monotonic=lambda: clock["mono"],
+                              client_factory=lambda store, now: SportClient(
+                                  store, now=now, transport=httpx.MockTransport(handler)))
+    await runner.cycle()
+    assert runner.next_check == clock["mono"] + 20
+    clock["wall"] += 20
+    clock["mono"] += 20
+    await runner.cycle()
+    assert [method for _, method, path in calls if path.endswith("/sign/schedule")] == ["GET", "GET"]
+    assert all(method != "POST" for _, method, _ in calls)
+    with StateStore(directory) as store:
+        assert store.data["queues"]["owner"][0]["status"] == "waiting"
+
+
 async def test_restriction_pauses_across_service_restart(tmp_path):
     now = 1900000000
     stamp = datetime.fromtimestamp(now + 86400, timezone.utc).isoformat()
@@ -156,7 +196,7 @@ async def test_rotated_tokens_are_kept_until_saved(tmp_path, monkeypatch):
         assert store.data["session"]["refresh_token"] == "new-refresh"
 
 
-@pytest.mark.parametrize("remaining,expected", [(250, 120), (150, 150), (120, 120), (90, 120)])
+@pytest.mark.parametrize("remaining,expected", [(50, 20), (30, 30), (20, 20), (19, 20)])
 async def test_service_reserves_midnight_without_shortening_interval(tmp_path, remaining, expected):
     from kronbot.agent import MSK
 
@@ -187,7 +227,7 @@ async def test_service_reserves_midnight_without_shortening_interval(tmp_path, r
     await runner.cycle()
     assert len(calls) == 1
     assert runner.next_check == 1000 + expected
-    elapsed = min(expected, remaining)
+    elapsed = expected
     clock["wall"] += elapsed - 1
     clock["mono"] += elapsed - 1
     await runner.cycle()
@@ -203,7 +243,9 @@ def test_midnight_reservation_respects_local_limit():
 
     midnight = datetime(2030, 1, 16, tzinfo=MSK).timestamp()
     assert auto_delay(midnight - 150, 300) == 300
-    assert auto_delay(midnight - 350, 300) == 350
+    assert auto_delay(midnight - 350, 300) == 300
+    assert auto_delay(midnight - 30) == 30
+    assert auto_delay(midnight - 19) == 20
 
 
 async def test_first_cycle_with_new_queue_waits_for_opening(tmp_path):
@@ -237,3 +279,158 @@ async def test_first_cycle_with_new_queue_waits_for_opening(tmp_path):
     clock["mono"] += 5
     await runner.cycle()
     assert len(calls) == 1
+
+
+def test_snapshot_notices_missing_and_replaced_executable(tmp_path):
+    from kronbot.service import installed_service_version
+
+    executable = tmp_path / "kronbot"
+    assert installed_service_version(executable) is None
+    executable.write_bytes(b"first")
+    original = installed_service_version(executable)
+    assert original is not None
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"second")
+    replacement.replace(executable)
+    assert installed_service_version(executable) != original
+    executable.unlink()
+    assert installed_service_version(executable) is None
+
+
+def test_update_waits_for_stable_installation_and_retries(tmp_path, monkeypatch):
+    from kronbot import service
+
+    current = [b"old"]
+    attempts = []
+    monkeypatch.setattr(service, "_installation_snapshot", lambda _: current[0])
+    monkeypatch.setattr(service.sys, "platform", "linux")
+
+    def execute(path, args):
+        attempts.append((path, args))
+        raise OSError("synthetic failure")
+
+    monkeypatch.setattr(service.os, "execv", execute)
+    executable = tmp_path / "kronbot"
+    monitor = service._InstallationMonitor(executable, tmp_path)
+    assert not monitor.poll()
+    current[0] = None
+    assert monitor.poll()
+    current[0] = b"new"
+    assert monitor.poll()
+    assert not attempts
+    assert monitor.poll()
+    assert attempts == [(str(executable), [str(executable), "service", "run", "--state-dir", str(tmp_path)])]
+    assert monitor.poll()
+    assert len(attempts) == 2
+
+
+def test_windows_update_queues_through_scheduler(tmp_path, monkeypatch):
+    from kronbot import service, _service_windows
+
+    current = [b"old"]
+    monkeypatch.setattr(service, "_installation_snapshot", lambda _: current[0])
+    monkeypatch.setattr(service.sys, "platform", "win32")
+    monkeypatch.setattr(service.os, "execv", lambda *args: pytest.fail("unmanaged process"))
+    queued = []
+    monkeypatch.setattr(_service_windows, "queue_restart", lambda *args: queued.append(args))
+    monitor = service._InstallationMonitor(tmp_path / "kronbot.exe", tmp_path)
+    current[0] = b"new"
+    assert monitor.poll()
+    assert monitor.poll()
+    assert monitor.restart_queued
+    assert queued == [(tmp_path / "kronbot.exe", tmp_path)]
+
+
+def test_windows_update_retries_failed_queue(tmp_path, monkeypatch):
+    from kronbot import service, _service_windows
+
+    current = [b"old"]
+    attempts = []
+    monkeypatch.setattr(service, "_installation_snapshot", lambda _: current[0])
+    monkeypatch.setattr(service.sys, "platform", "win32")
+
+    def queue(*args):
+        attempts.append(args)
+        if len(attempts) == 1:
+            raise RuntimeError("temporary")
+
+    monkeypatch.setattr(_service_windows, "queue_restart", queue)
+    monitor = service._InstallationMonitor(tmp_path / "kronbot.exe", tmp_path)
+    current[0] = b"new"
+    assert monitor.poll()
+    assert monitor.poll()
+    assert not monitor.restart_queued
+    assert monitor.poll()
+    assert monitor.restart_queued
+    assert len(attempts) == 2
+
+
+def test_version_marker_is_valid_only_while_locked(tmp_path):
+    from kronbot.service import _published_version, running_service_version
+
+    directory = tmp_path / "state"
+    version = "a" * 64
+    assert running_service_version(directory) is None
+    with _published_version(directory, version):
+        assert running_service_version(directory) == version
+    assert running_service_version(directory) is None
+    (directory / "service-version").write_text(version, encoding="ascii")
+    (directory / "service-version").chmod(0o600)
+    assert running_service_version(directory) is None
+
+
+async def test_update_handoff_waits_for_post_client_close_and_lock(tmp_path, monkeypatch):
+    from kronbot import service
+
+    now = 1900000000
+    stamp = datetime.fromtimestamp(now + 86400, timezone.utc).isoformat()
+    directory = tmp_path / "state"
+    with StateStore(directory) as store:
+        store.data["session"] = session(now)
+        store.data["force_limits"] = True
+        store.data["queues"]["owner"] = [{"lesson_id": 1, "section_name": "Секция", "starts_at": stamp,
+                                            "status": "waiting", "refusal_code": None}]
+        store.save()
+    reached, release = asyncio.Event(), asyncio.Event()
+    closed = []
+    current = [b"old"]
+
+    async def handler(request):
+        if request.method == "POST":
+            reached.set()
+            await release.wait()
+            return httpx.Response(200, json={"error_code": 0, "result": [1]})
+        if request.url.path.endswith("/sign/schedule"):
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [lesson(1, stamp, 1)]}]})
+        if request.url.path.endswith("/personal/calendar"):
+            return httpx.Response(200, json={"error_code": 0, "result": []})
+        return httpx.Response(200, json={"error_code": 0, "result": {"free_attempts": 1, "can_sign_in": True}})
+
+    class Client(SportClient):
+        async def close(self):
+            await super().close()
+            closed.append(True)
+
+    class Replaced(Exception):
+        pass
+
+    def execute(path, args):
+        assert closed == [True]
+        with StateStore(directory) as store:
+            assert store.data["queues"]["owner"] == []
+        raise Replaced()
+
+    monkeypatch.setattr(service, "_installation_snapshot", lambda _: current[0])
+    monkeypatch.setattr(service, "_UPDATE_INTERVAL", 0.001)
+    monkeypatch.setattr(service.sys, "platform", "linux")
+    monkeypatch.setattr(service.os, "execv", execute)
+    monitor = service._InstallationMonitor(tmp_path / "kronbot", directory)
+    runner = BackgroundRunner(directory, now=lambda: now, installation_monitor=monitor,
+                              client_factory=lambda store, now: Client(store, now=now, transport=httpx.MockTransport(handler)))
+    task = asyncio.create_task(runner.run())
+    await reached.wait()
+    current[0] = b"new"
+    assert not task.done()
+    release.set()
+    with pytest.raises(Replaced):
+        await asyncio.wait_for(task, timeout=2)

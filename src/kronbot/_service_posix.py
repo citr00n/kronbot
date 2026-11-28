@@ -121,8 +121,8 @@ def _unquote(token: str) -> str:
     return value
 
 
-def configured_state_dir() -> Path | None:
-    """Read the state directory from this application's installed definition."""
+def _configured_paths() -> tuple[Path, Path] | None:
+    """Read validated executable and state paths from our service definition."""
     kind = _platform()
     path = _path(kind)
     try:
@@ -162,7 +162,7 @@ def configured_state_dir() -> Path | None:
             or not Path(directory).is_absolute()
         ):
             raise ValueError
-        return Path(directory)
+        return Path(executable), Path(directory)
     except (
         OSError,
         ValueError,
@@ -177,6 +177,16 @@ def configured_state_dir() -> Path | None:
         raise RuntimeError(
             "Не удалось прочитать принадлежащую kronbot конфигурацию службы."
         ) from None
+
+
+def configured_state_dir() -> Path | None:
+    paths = _configured_paths()
+    return paths[1] if paths is not None else None
+
+
+def configured_executable() -> Path | None:
+    paths = _configured_paths()
+    return paths[0] if paths is not None else None
 
 
 def _command(

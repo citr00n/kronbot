@@ -86,6 +86,7 @@ async def test_confirmation_after_save_and_booking(tmp_path, monkeypatch, confir
         await agent.check(allow_booking=True)
         assert store.data["queues"]["owner"] == []
         assert len(sent) == 1 and "подтверждена" in sent[0].content.decode()
+        assert "Personal section" in sent[0].content.decode()
         assert sent[0].headers["authorization"] == "Bearer " + TOKEN
         assert (any(action.startswith("POST ") for action in actions)) == (confirmation == "post")
         await agent.check(allow_booking=False)
@@ -146,6 +147,7 @@ async def test_unmatched_forecast_only_after_start(tmp_path, monkeypatch):
         current[0] = (prototype + timedelta(days=14, seconds=1)).timestamp()
         await agent.check(allow_booking=False)
         assert len(sent) == 1 and "прогноз" in sent[0].content.decode()
+        assert "Personal section" in sent[0].content.decode()
         await agent.check(allow_booking=False)
         assert len(sent) == 1
         await sport.close()
@@ -196,10 +198,11 @@ async def test_post_errors_are_notified_after_state_save(tmp_path, monkeypatch, 
         assert agent.queue()[0]["status"] == result
         assert len(sent) == 1
         assert b"personal secret" not in sent[0].content
+        assert "Personal section" in sent[0].content.decode()
         await sport.close()
     with StateStore(directory) as store:
         assert store.data["queues"]["owner"][0]["status"] == result
-        assert store.data["ntfy"]["last_error"] == result
+        assert store.data["ntfy"]["last_error"] is not None
 
 
 async def test_background_runner_deduplicates_errors_across_new_agents(tmp_path, monkeypatch):
@@ -261,4 +264,138 @@ async def test_all_posts_precede_notifications(tmp_path, monkeypatch):
         agent.add(_lesson(row(2, start)))
         await agent.check(allow_booking=True)
         assert actions == ["post", "notify", "notify"]
+        await sport.close()
+
+
+async def test_multiple_confirmations_use_sanitized_section_names(tmp_path, monkeypatch):
+    sent = []
+    intercept(monkeypatch, sent)
+    start = datetime.fromtimestamp(NOW + 86400, timezone.utc)
+    first, second = row(1, start, signed=True), row(2, start, signed=True)
+    first["section_name"] = "Yoga\n\x1bPilates"
+    second["section_name"] = "\n\x00"
+
+    def handler(request):
+        return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [first, second]}]})
+
+    with StateStore(tmp_path / "state") as store:
+        configure(store)
+        sport = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: NOW)
+        agent = Agent(store, sport, now=lambda: NOW)
+        agent.add(_lesson(row(1, start)))
+        agent.add(_lesson(row(2, start)))
+        agent.queue()[0]["section_name"] = first["section_name"]
+        agent.queue()[1]["section_name"] = second["section_name"]
+        await agent.check(allow_booking=False)
+        assert not agent.queue()
+        messages = [request.content.decode() for request in sent]
+        assert len(messages) == 2
+        assert "Yoga Pilates" in messages[0]
+        assert "название секции не указано" in messages[1]
+        assert all("\n" not in message and "\x1b" not in message and "\x00" not in message
+                   for message in messages)
+        await sport.close()
+
+
+async def test_post_exception_identifies_section_without_server_details(tmp_path, monkeypatch):
+    sent = []
+    intercept(monkeypatch, sent)
+    start = datetime.fromtimestamp(NOW + 86400, timezone.utc)
+    lesson = row(1, start)
+    lesson["section_name"] = "Climbing\nHall"
+
+    def handler(request):
+        if request.url.path.endswith("/sign/schedule"):
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [lesson]}]})
+        if request.url.path.endswith("/personal/calendar"):
+            return httpx.Response(200, json={"error_code": 0, "result": []})
+        if request.method == "POST":
+            raise httpx.ReadError("personal secret " + TOKEN, request=request)
+        return httpx.Response(200, json={"error_code": 0, "result": {"free_attempts": 1, "can_sign_in": True}})
+
+    with StateStore(tmp_path / "state") as store:
+        configure(store)
+        sport = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: NOW)
+        agent = Agent(store, sport, now=lambda: NOW)
+        agent.add(_lesson(lesson))
+        with pytest.raises(SportError):
+            await agent.check(allow_booking=True)
+        assert agent.queue()[0]["status"] == "uncertain"
+        assert len(sent) == 1
+        message = sent[0].content.decode()
+        assert "Climbing Hall" in message and "\n" not in message
+        assert "personal secret" not in message and TOKEN not in message
+        await sport.close()
+
+
+async def test_error_deduplication_tracks_each_event_and_section(tmp_path, monkeypatch):
+    sent = []
+    intercept(monkeypatch, sent)
+    directory = tmp_path / "state"
+    with StateStore(directory) as store:
+        configure(store)
+        await notifications.error(store, [("rejected", "Yoga"), ("rejected", "Dance")])
+        assert len(sent) == 2
+    with StateStore(directory) as store:
+        await notifications.error(store, [("rejected", "Yoga"), ("rejected", "Dance")])
+        assert len(sent) == 2
+        await notifications.error(store, [("uncertain", "Yoga"), ("rejected", "Dance")])
+        assert len(sent) == 3
+        assert "Yoga" in sent[-1].content.decode()
+        await notifications.error(store, [])
+        await notifications.error(store, [("rejected", "Dance")])
+        assert len(sent) == 4
+
+
+async def test_ambiguous_forecast_notifies_once_with_section(tmp_path, monkeypatch):
+    sent = []
+    intercept(monkeypatch, sent)
+    prototype = datetime.fromtimestamp(NOW - 86400, timezone.utc)
+    target = prototype + timedelta(days=14)
+    original = row(1, prototype)
+    original["section_name"] = "Forecast\nYoga"
+    first, second = row(2, target), row(3, target)
+
+    def handler(request):
+        return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [first, second]}]})
+
+    with StateStore(tmp_path / "state") as store:
+        configure(store)
+        sport = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: NOW)
+        agent = Agent(store, sport, now=lambda: NOW)
+        agent.add_forecast(_lesson(original))
+        await agent.check(allow_booking=False)
+        await agent.check(allow_booking=False)
+        assert len(sent) == 1
+        message = sent[0].content.decode()
+        assert "Forecast Yoga" in message and "неоднозначен" in message
+        assert "\n" not in message and agent.queue()[0]["status"] == "waiting"
+        await sport.close()
+
+
+async def test_forecast_mismatch_reports_section_after_binding(tmp_path, monkeypatch):
+    sent = []
+    intercept(monkeypatch, sent)
+    prototype = datetime.fromtimestamp(NOW - 86400, timezone.utc)
+    original = row(1, prototype)
+    original["section_name"] = "Yoga"
+    actual = row(2, prototype + timedelta(days=14))
+    actual["section_name"] = "Yoga new"
+    actual["room_name"] = "Other room"
+
+    def handler(request):
+        return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [actual]}]})
+
+    with StateStore(tmp_path / "state") as store:
+        configure(store)
+        sport = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: NOW)
+        agent = Agent(store, sport, now=lambda: NOW)
+        agent.add_forecast(_lesson(original))
+        await agent.check(allow_booking=False)
+        assert len(sent) == 1
+        message = sent[0].content.decode()
+        assert "Yoga" in message and "изменились" in message
+        assert agent.queue()[0]["lesson_id"] == 2
+        await agent.check(allow_booking=False)
+        assert len(sent) == 1
         await sport.close()

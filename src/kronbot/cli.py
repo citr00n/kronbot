@@ -15,7 +15,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .agent import MSK, Agent, QueueError, opening_window
+from .agent import MSK, Agent, QueueError, auto_delay, opening_wait, opening_window
 from .auth import AuthError, ItmoAuth, LoginRequired, Restricted
 from .browser import BrowserError
 from .login_guides import LOGIN_GUIDE
@@ -35,9 +35,10 @@ FORECAST_STATUSES = {
 }
 SERVICE_PAUSED_NOTICE = "Фоновая автозапись на паузе. После окончания ограничений возобновите её клавишей p в TUI или командой kronbot service start."
 FORCE_WARNING = (
-    "ВНИМАНИЕ: форсированный режим отключает локальный лимит 60 запросов в час "
-    "и сокращает интервал фоновой проверки до 10 секунд. Это повышает нагрузку "
-    "и риск ограничений аккаунта. Серверные блокировки 403/429, авторизация, "
+    "ВНИМАНИЕ: форсированный режим обходит локальный лимит "
+    "60 изменяющих запросов в час; интервал фоновой "
+    "проверки сокращается до 10 секунд. Это повышает нагрузку и риск ограничений. "
+    "Серверные блокировки 403/429, авторизация, "
     "проверка попыток и защита неопределённого исхода сохраняются. "
     "Режим действует также на фоновую службу."
 )
@@ -407,6 +408,8 @@ async def execute(args, store, sport, *, cancel=None, now=time.time, monotonic=t
         print("Локальная очередь обновлена.")
         return 0
     if command == "schedule" or command == "queue" and args.queue_command in ("add", "forecast"):
+        if command == "schedule":
+            sport.reserve_manual_refresh()
         await agent.check(allow_booking=False)
         if command == "schedule":
             if not agent.snapshot:
@@ -457,29 +460,30 @@ async def execute(args, store, sport, *, cancel=None, now=time.time, monotonic=t
     if command == "watch":
         print("Автозапись запущена. Остановка: Ctrl+C.")
         previous = {(x["lesson_id"], _unbound_forecast(x)): x["status"] for x in agent.queue()}
-        window_announced = False
+        first_cycle = True
         while not cancel.is_set():
             queue = agent.queue()
             if not any(x["status"] in ("waiting", "uncertain") for x in queue):
                 return 0
-            active = opening_window(store, now())
-            sport.opening_window_active = active
-            if active and not window_announced:
-                print(
-                    "Окно открытия: на 5 минут временно отключён локальный лимит "
-                    "60 запросов в час; серверные ограничения продолжают действовать.",
-                    file=sys.stderr,
-                )
-            window_announced = active
             forced = store.data["force_limits"]
-            delay = 10.0 if forced or active else 120.0
+            if first_cycle and not forced and any(x["status"] == "waiting" for x in queue):
+                delay = opening_wait(now())
+                if delay:
+                    try:
+                        await asyncio.wait_for(cancel.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+                    if cancel.is_set():
+                        return 0
+            first_cycle = False
+            sport.opening_window_active = opening_window(store, now())
+            delay = 10.0 if forced else 20.0
             try:
                 await agent.check(allow_booking=True)
             except NetworkBlocked:
                 raise
             except LocalLimit as exc:
                 print(str(exc), file=sys.stderr)
-                delay = max(delay, exc.until - now())
             except (Restricted, LoginRequired):
                 raise
             except (SportError, AuthError) as exc:
@@ -503,10 +507,7 @@ async def execute(args, store, sport, *, cancel=None, now=time.time, monotonic=t
                     print("Проверьте запись в My ITMO; повторная попытка требует подтверждения.", file=sys.stderr)
                     return 4
                 return 0
-            local_now = datetime.fromtimestamp(now(), MSK)
-            midnight = datetime.combine(local_now.date() + timedelta(days=1), datetime.min.time(), MSK)
-            until_midnight = midnight.timestamp() - now()
-            delay = min(delay, max(10.0, until_midnight))
+            delay = auto_delay(now(), delay, forced=forced)
             try:
                 await asyncio.wait_for(cancel.wait(), timeout=delay)
             except TimeoutError:
@@ -570,7 +571,48 @@ def _same_directory(left: Path, right: Path) -> bool:
     )
 
 
-def _service_notice(directory: Path, *, install: bool = False) -> str:
+def _sync_service_version(manager, directory: Path, *, state_locked: bool) -> str:
+    """Перезапустить только службу этого же установленного инструмента между циклами."""
+    invoked = Path(sys.argv[0])
+    if invoked.name.lower() not in ("kronbot", "kronbot.exe") or not invoked.is_file():
+        return ""
+    executable = manager.configured_executable()
+    if executable is None or not _same_directory(invoked, executable):
+        return ""
+
+    from .service import installed_service_version, running_service_version
+
+    installed = installed_service_version(executable)
+    if installed is None:
+        return "Обновление пакета ещё не завершено; проверьте фоновую службу позднее."
+    running = running_service_version(directory)
+    if running == installed:
+        return ""
+    # Не запускать службу из окружения, которое пакетный менеджер ещё заменяет.
+    time.sleep(1)
+    if installed_service_version(executable) != installed:
+        return "Обновление пакета ещё не завершено; проверьте фоновую службу позднее."
+    if running_service_version(directory) == installed:
+        return ""
+
+    def restart():
+        if manager.status() != "running":
+            return "Фоновая служба остановлена. Выполните kronbot service start."
+        if running_service_version(directory) != installed:
+            manager.stop()
+            manager.start()
+        return ""
+
+    if state_locked:
+        return restart()
+    try:
+        with StateStore(directory):
+            return restart()
+    except StateLocked:
+        return "Не удалось обновить фоновую службу: состояние занято. Повторите позже."
+
+
+def _service_notice(directory: Path, *, install: bool = False, state_locked: bool = False) -> str:
     """Проверить службу текущего каталога; TUI может установить отсутствующую."""
     try:
         manager = _service_manager()
@@ -585,8 +627,8 @@ def _service_notice(directory: Path, *, install: bool = False) -> str:
             return "Фоновая служба настроена для другого каталога состояния. Проверьте KRONBOT_STATE_DIR."
         if status != "running":
             return "Фоновая служба остановлена. Выполните kronbot service start."
-        return ""
-    except (RuntimeError, OSError, ValueError):
+        return _sync_service_version(manager, directory, state_locked=state_locked)
+    except (StateError, RuntimeError, OSError, ValueError):
         return "Не удалось проверить или установить фоновую службу. Проверьте kronbot service status."
 
 
@@ -645,6 +687,7 @@ def _service_command(args) -> int:
             if until > time.time():
                 raise NetworkBlocked(until)
             if action == "install":
+                print("Установка фоновой службы…", file=sys.stderr, flush=True)
                 manager.install(_service_executable(), directory)
             else:
                 manager.start()

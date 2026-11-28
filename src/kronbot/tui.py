@@ -4,9 +4,10 @@ import asyncio
 import calendar
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -19,11 +20,12 @@ from .auth import AuthError, ItmoAuth, LoginRequired, Restricted
 from .browser import BrowserError
 from .login_guides import LOGIN_GUIDE
 from .notifications import validate_url
-from .sport import LocalLimit, NetworkBlocked, SportClient, SportError, clean_text, forecast_prototypes
+from .sport import Booking, LocalLimit, NetworkBlocked, SportClient, SportError, clean_text, forecast_prototypes
 from .state import StateError, StateLocked, StateStore
 from .updates import check_update
 
 STATUSES = {"waiting": "Ожидает", "uncertain": "Проверьте в My ITMO", "booked": "Записан", "rejected": "Отказ", "expired": "Истекло"}
+BOOKING_TYPES = {1: "Открытое занятие", 2: "Свободное посещение", 5: "Отработка", 6: "Сдача нормативов", 7: "Экстернат", 8: "Дополнительное занятие"}
 
 FORECAST_STATUSES = {
     "not_checked": "Ещё не проверен",
@@ -58,8 +60,9 @@ class ForceLimitsScreen(ConfirmScreen):
     def __init__(self):
         super().__init__(
             "ВНИМАНИЕ: повышенная частота запросов может привести к ограничению доступа "
-            "или другим последствиям для аккаунта. Локальный лимит 60 спортивных запросов "
-            "в час отключается, повторная автоматическая проверка — каждые 10 секунд вместо 120. "
+            "или другим последствиям для аккаунта. Квоты на GET расписания нет; "
+            "лимит 60 изменяющих запросов POST/DELETE в час отключается; "
+            "автоинтервал сокращается до 10 секунд вместо 20. "
             "Настройка также действует на фоновую службу. Серверные блокировки 403/429, "
             "авторизация, проверка попыток и защита неопределённого исхода остаются обязательными. "
             "Включить принудительный режим?"
@@ -243,6 +246,7 @@ class NtfyScreen(ModalScreen[bool]):
 
 
 class KronbotApp(App):
+    TITLE = "kronbot"
     CSS = """
     Screen { layout: vertical; }
     .dialog { width: 75%; max-width: 80; height: auto; max-height: 95%; padding: 1 2; border: solid $accent; background: $surface; align: center middle; }
@@ -263,9 +267,11 @@ class KronbotApp(App):
     #filter-search-row, #filter-options { height: 3; }
     #filter-search { width: 1fr; }
     #filter-type { width: 18; }
+    #lesson-type { width: 22; }
     #filter-options Select { width: 1fr; }
     #filter-clear { width: 14; min-width: 14; }
     #date-filter { height: 1; }
+    #schedule-legend { height: auto; }
     #calendar-controls { height: 3; }
     #calendar-month { width: 1fr; content-align: center middle; }
     #calendar-legend { height: auto; }
@@ -297,6 +303,8 @@ class KronbotApp(App):
         self.store = store
         self.sport = sport or SportClient(store, now=now)
         self.agent = Agent(store, self.sport, now=now, monotonic=monotonic)
+        self.agent.on_change = self._agent_changed
+        self.previous_snapshot = []
         self.now, self.monotonic = now, monotonic
         self.service_active = service_active
         self.service_probe = service_probe
@@ -318,6 +326,7 @@ class KronbotApp(App):
         self.bookings_snapshot = []
         self.bookings_stale = True
         self.bookings_owner = None
+        self.booking_sources = {}
         self.isu_checked = False
         self.filter_type = "all"
         self.filter_ids = None
@@ -326,7 +335,9 @@ class KronbotApp(App):
         self.filter_task = None
         self.schedule_selection = None
         self.hidden_schedule_selection = None
+        self.hidden_schedule_scroll = None
         self.selected_date = None
+        self.pending_scroll = {}
         today = datetime.fromtimestamp(now(), MSK).date()
         self.calendar_month = today.replace(day=1)
         self.calendar_days = []
@@ -336,10 +347,10 @@ class KronbotApp(App):
     def compose(self):
         yield Header()
         yield Static("", id="status", markup=False)
-        force_warning = Static("ВНИМАНИЕ: локальные лимиты отключены; автоинтервал 10 с", id="force-warning", markup=False)
+        force_warning = Static("ВНИМАНИЕ: лимит изменений отключён; автоинтервал 10 с", id="force-warning", markup=False)
         force_warning.display = False
         yield force_warning
-        opening_warning = Static("ОКНО ОТКРЫТИЯ: опрос каждые 10 с; лимит 60 запросов/час отключён", id="opening-warning", markup=False)
+        opening_warning = Static("ОКНО ОТКРЫТИЯ: автоинтервал 20 с; лимит изменений действует", id="opening-warning", markup=False)
         opening_warning.display = False
         yield opening_warning
         yield Static("", id="error", markup=False)
@@ -351,12 +362,26 @@ class KronbotApp(App):
                 with Horizontal(id="filter-search-row"):
                     yield Input(placeholder="Поиск секции или зала (/)", id="filter-search")
                     yield Select([("Все виды спорта", "all")], value="all", allow_blank=False, id="filter-type")
+                    yield Select(
+                        [("Все типы занятий", "all")]
+                        + [(name, str(ident)) for ident, name in BOOKING_TYPES.items()]
+                        + [("Неизвестный тип", "unknown")],
+                        value="all", allow_blank=False, id="lesson-type",
+                    )
                 with Horizontal(id="filter-options"):
                     yield Select([("Запись: любая", "all"), ("Запись: да", "yes"), ("Запись: нет", "no")], value="all", allow_blank=False, id="filter-sign")
                     yield Select([("Места: любые", "all"), ("Места: есть", "yes"), ("Места: нет", "no")], value="all", allow_blank=False, id="filter-places")
                     yield Select([("Время: любое", "all"), ("До 12:00", "morning"), ("12:00–17:59", "day"), ("С 18:00", "evening")], value="all", allow_blank=False, id="filter-time")
                     yield Button("Сброс", id="filter-clear")
                 yield Static("", id="date-filter", markup=False)
+                yield Static(
+                    Text.assemble(
+                        ("Зелёный — доступно или ✓ записан", "green"), "; ",
+                        ("жёлтый — прогноз (~)", "yellow"), "; ",
+                        ("красный — недоступно", "red"), "; ! — пересечение.",
+                    ),
+                    id="schedule-legend", markup=False,
+                )
                 yield DataTable(id="schedule", cursor_type="row")
             with TabPane("Календарь", id="calendar-tab"):
                 with Horizontal(id="calendar-controls"):
@@ -391,18 +416,22 @@ class KronbotApp(App):
         yield Footer()
 
     def on_mount(self):
-        self.query_one("#schedule", DataTable).add_columns("ID", "МСК", "Секция", "Зал", "Места", "Доступность", "Очередь")
+        schedule = self.query_one("#schedule", DataTable)
+        schedule.add_column("ID", width=6)
+        self.schedule_section_column = schedule.add_column("Секция", width=6)
+        schedule.add_column("МСК", width=11)
+        schedule.add_columns("Тип занятия", "Зал", "Места", "Очередь")
         self.query_one("#calendar", DataTable).add_columns("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
         self.query_one("#queue", DataTable).add_columns("ID", "МСК", "Секция", "Статус")
         self.query_one("#forecasts", DataTable).add_columns("Прототип", "Начало (МСК)", "Статус / причина", "Реальный ID", "Проверено (МСК)", "Отличия")
-        self.query_one("#bookings", DataTable).add_columns("ID", "МСК", "Секция", "Зал")
+        self.query_one("#bookings", DataTable).add_columns("ID", "МСК", "Секция", "Зал", "Источник")
         self._render()
         self.update_task = asyncio.create_task(self._check_update())
         self.set_interval(0.5, self._tick)
         if self.store.data["session"] is None:
             self.action_login()
         else:
-            self.action_refresh()
+            self._start()
 
     def on_unmount(self):
         self.update_task.cancel()
@@ -430,6 +459,7 @@ class KronbotApp(App):
             self.bookings_snapshot = []
             self.bookings_stale = True
             self.bookings_owner = owner
+            self.booking_sources = {}
         expiry = ""
         if session:
             expiry = " | access: " + datetime.fromtimestamp(session["access_expires_at"], MSK).strftime("%d.%m %H:%M")
@@ -478,39 +508,62 @@ class KronbotApp(App):
         )
         self._render_calendar(queue)
         table = self.query_one("#schedule", DataTable)
-        scroll = (table.scroll_x, table.scroll_y)
+        self._remember_scroll(table)
         selected = self.hidden_schedule_selection or self._selected(table) or self.schedule_selection
         table.clear()
         forecasts = forecast_prototypes(self.agent.snapshot, self.now())
-        visible = [(lesson, False) for lesson in self.agent.snapshot if self._matches_filters(lesson)]
-        visible += [(lesson, True) for lesson in forecasts if self._matches_filters(lesson, forecast=True)]
-        visible_ids = {f"forecast:{lesson.id}" if forecast else str(lesson.id) for lesson, forecast in visible}
+        def section(lesson, forecast):
+            name = clean_text(lesson.section_name)
+            if forecast:
+                return Text(f"~ {name}", style="yellow")
+            marker = "✓ " if lesson.signed else ""
+            overlap = " !" if lesson.intersection else ""
+            available = (
+                lesson.signed or lesson.section_level == 1 and lesson.type_id != 1
+                and lesson.starts_at.timestamp() > self.now()
+                and lesson.available > 0 and lesson.can_sign_in
+            )
+            return Text(f"{marker}{name}{overlap}", style="green" if available else "red")
+
+        visible = [(lesson, False, section(lesson, False)) for lesson in self.agent.snapshot if self._matches_filters(lesson)]
+        visible += [(lesson, True, section(lesson, True)) for lesson in forecasts if self._matches_filters(lesson, forecast=True)]
+        empty_message = "Нет занятий на две недели вперёд" if not self.agent.snapshot else "Нет занятий по фильтрам"
+        section_width = max(
+            6,
+            max((label.cell_len for _, _, label in visible), default=0)
+            if visible else cell_len(empty_message),
+        )
+        table.columns[self.schedule_section_column].width = section_width
+        visible_ids = {f"forecast:{lesson.id}" if forecast else str(lesson.id) for lesson, forecast, _ in visible}
+        if selected and selected not in visible_ids and self.hidden_schedule_selection is None:
+            self.hidden_schedule_scroll = self.pending_scroll[table]
+        elif selected in visible_ids and self.hidden_schedule_selection is not None:
+            if self.hidden_schedule_scroll is not None:
+                self.pending_scroll[table] = self.hidden_schedule_scroll
+            self.hidden_schedule_scroll = None
         self.hidden_schedule_selection = selected if selected and selected not in visible_ids else None
-        for lesson, forecast in visible:
+        for lesson, forecast, label in visible:
             queued = [
                 x for x in queue
                 if (x.get("forecast", {}).get("prototype_lesson_id") == lesson.id
                     if forecast else x["lesson_id"] == lesson.id and not (
                         x.get("forecast") and not x["forecast"]["bound"]))
             ]
-            availability = "Неизвестно" if forecast else ("Да" if lesson.can_sign_in else "Нет")
-            if not forecast and lesson.intersection:
-                availability += "; Пересечение с расписанием"
             starts_at = lesson.starts_at + timedelta(days=14) if forecast else lesson.starts_at
             table.add_row(
-                Text(f"~{lesson.id} (прототип)" if forecast else str(lesson.id)),
+                Text(str(lesson.id)),
+                label,
                 Text(starts_at.astimezone(MSK).strftime("%d.%m %H:%M")),
-                Text(("Прогноз: " if forecast else "") + clean_text(lesson.section_name)),
+                Text(BOOKING_TYPES.get(lesson.type_id, "Неизвестный тип")),
                 Text(clean_text(lesson.room_name)),
                 Text("Неизвестно" if forecast else str(lesson.available)),
-                Text(availability),
-                Text("; ".join(STATUSES[x["status"]] + (" (прогноз)" if x.get("forecast") is not None else "") for x in queued)),
+                Text("; ".join(self._queue_status(x) + (" (прогноз)" if x.get("forecast") is not None else "") for x in queued)),
                 key=f"forecast:{lesson.id}" if forecast else str(lesson.id),
             )
         if not visible:
             table.add_row(
                 Text(""),
-                Text("Нет занятий на две недели вперёд" if not self.agent.snapshot else "Нет занятий по фильтрам"),
+                Text(empty_message),
                 Text(""),
                 Text(""),
                 Text(""),
@@ -518,14 +571,14 @@ class KronbotApp(App):
                 Text(""),
             )
         self._restore(table, selected)
-        table.call_after_refresh(table.scroll_to, *scroll, animate=False)
+        self._restore_scroll(table)
         self.schedule_selection = selected
         table = self.query_one("#queue", DataTable)
-        scroll = (table.scroll_x, table.scroll_y)
+        self._remember_scroll(table)
         selected = self._selected(table)
         table.clear()
         for item in queue:
-            status = STATUSES[item["status"]]
+            status = self._queue_status(item)
             if item.get("forecast") is not None:
                 status += " — прогноз"
             if item["refusal_code"] is not None:
@@ -544,9 +597,9 @@ class KronbotApp(App):
         if not queue:
             table.add_row(Text(""), Text("Очередь пуста"), Text(""), Text(""))
         self._restore(table, selected)
-        table.call_after_refresh(table.scroll_to, *scroll, animate=False)
+        self._restore_scroll(table)
         table = self.query_one("#forecasts", DataTable)
-        scroll = (table.scroll_x, table.scroll_y)
+        self._remember_scroll(table)
         selected = self._selected(table)
         table.clear()
         diagnostics = self.agent.forecast_diagnostics() if session else []
@@ -564,9 +617,9 @@ class KronbotApp(App):
         if not diagnostics:
             table.add_row(Text(""), Text("Нет прогнозов"), Text(""), Text(""), Text(""), Text(""))
         self._restore(table, selected)
-        table.call_after_refresh(table.scroll_to, *scroll, animate=False)
+        self._restore_scroll(table)
         table = self.query_one("#bookings", DataTable)
-        scroll = (table.scroll_x, table.scroll_y)
+        self._remember_scroll(table)
         selected = self._selected(table)
         table.clear()
         for booking in self.bookings_snapshot:
@@ -575,16 +628,77 @@ class KronbotApp(App):
                 Text(booking.starts_at.astimezone(MSK).strftime("%d.%m %H:%M")),
                 Text(clean_text(booking.section_name)),
                 Text(clean_text(booking.room_name)),
+                Text(self.booking_sources.get(booking.id, "Список записей")),
                 key=str(booking.id),
             )
         if not self.bookings_snapshot:
-            table.add_row(Text(""), Text("Нет активных записей"), Text(""), Text(""))
+            table.add_row(Text(""), Text("Нет активных записей"), Text(""), Text(""), Text(""))
         self._restore(table, selected)
-        table.call_after_refresh(table.scroll_to, *scroll, animate=False)
+        self._restore_scroll(table)
+
+    def _remember_scroll(self, table):
+        self.pending_scroll.setdefault(table, (table.scroll_x, table.scroll_y))
+
+    def _restore_scroll(self, table):
+        def restore():
+            scroll = self.pending_scroll.pop(table, None)
+            if scroll is not None:
+                table.scroll_to(*scroll, animate=False)
+        table.call_after_refresh(restore)
+
+    def _queue_status(self, item):
+        forecast = item.get("forecast")
+        if (item["lesson_id"] == self.agent.processing_id
+                and not (forecast and not forecast["bound"])):
+            return "Обрабатывается"
+        return STATUSES[item["status"]]
+
+    def _agent_changed(self):
+        if self.is_mounted:
+            self._show_confirmed(self.previous_snapshot)
+            self._render()
+
+    def _show_confirmed(self, previous_snapshot=()):
+        """Отобразить только подтверждённые результаты, пока список записей обновляется."""
+        confirmed = self.agent.confirmed_ids
+        if not confirmed:
+            return
+        known = {booking.id for booking in self.bookings_snapshot}
+        for lesson in (*self.agent.snapshot, *previous_snapshot):
+            if lesson.id in confirmed and lesson.id not in known:
+                self.bookings_snapshot.append(Booking(
+                    lesson.id, lesson.starts_at, lesson.section_name, lesson.room_name,
+                    lesson.section_level, None, lesson.ends_at, lesson.type_id,
+                ))
+                known.add(lesson.id)
+                self.booking_sources[lesson.id] = "Подтверждено API/календарём"
+        self.agent.snapshot = [
+            replace(lesson, signed=True) if lesson.id in confirmed else lesson
+            for lesson in self.agent.snapshot
+        ]
+        self.bookings_stale = True
+
+    def _show_cancellation(self, booking):
+        affected = {
+            item.id for item in self.bookings_snapshot
+            if item.id == booking.id or (
+                booking.section_level in (2, 3, 4)
+                and item.lesson_group_id == booking.lesson_group_id
+            )
+        }
+        self.bookings_snapshot = [item for item in self.bookings_snapshot if item.id not in affected]
+        self.booking_sources = {key: value for key, value in self.booking_sources.items() if key not in affected}
+        self.agent.snapshot = [
+            replace(lesson, signed=False) if lesson.id in affected else lesson
+            for lesson in self.agent.snapshot
+        ]
+        self.agent.confirmed_ids.difference_update(affected)
+        self.stale = True
 
     def _matches_filters(self, lesson, *, forecast=False):
         search = self.query_one("#filter-search", Input).value.strip().casefold()
         sport_type = self.query_one("#filter-type", Select).value
+        lesson_type = self.query_one("#lesson-type", Select).value
         sign = self.query_one("#filter-sign", Select).value
         places = self.query_one("#filter-places", Select).value
         period = self.query_one("#filter-time", Select).value
@@ -596,6 +710,9 @@ class KronbotApp(App):
             (not search or search in clean_text(lesson.section_name).casefold()
              or search in clean_text(lesson.room_name).casefold())
             and (sport_type == "all" or self.filter_ids is not None and lesson.id in self.filter_ids)
+            and (lesson_type == "all"
+                 or lesson_type == "unknown" and lesson.type_id not in BOOKING_TYPES
+                 or lesson_type == str(lesson.type_id))
             and (sign == "all" or not forecast and (sign == "yes") == lesson.can_sign_in)
             and (places == "all" or not forecast and (places == "yes") == (lesson.available > 0))
             and (period == "all" or period == "morning" and hour < 12
@@ -620,7 +737,7 @@ class KronbotApp(App):
                 self._render()
                 if selected != "all":
                     self._start_filter()
-        elif event.select.id in ("filter-sign", "filter-places", "filter-time"):
+        elif event.select.id in ("filter-sign", "filter-places", "filter-time", "lesson-type"):
             self._render()
 
     def _render_calendar(self, queue):
@@ -688,7 +805,7 @@ class KronbotApp(App):
         if event.button.id == "filter-clear":
             self.selected_date = None
             self.query_one("#filter-search", Input).value = ""
-            for selector in ("#filter-type", "#filter-sign", "#filter-places", "#filter-time"):
+            for selector in ("#filter-type", "#lesson-type", "#filter-sign", "#filter-places", "#filter-time"):
                 self.query_one(selector, Select).value = "all"
             self._render()
         elif event.button.id == "calendar-prev":
@@ -726,9 +843,6 @@ class KronbotApp(App):
             self.error = "Не удалось сохранить настройку форсирования."
         else:
             self.auto_interval = auto_delay(self.now(), 10, forced=True) if enabled else auto_delay(self.now())
-            if enabled:
-                # This deadline is set only by LocalLimit; server blocks live in state.
-                self.limit_until = 0
             if max(self.store.data["blocked_until"].values(), default=0) <= self.now():
                 self.error = ""
         self._render()
@@ -757,7 +871,7 @@ class KronbotApp(App):
             try:
                 lessons = await self.sport.schedule(today, today + timedelta(days=14), sport_type_id=selected)
             except (AuthError, SportError, StateError) as exc:
-                if isinstance(exc, LocalLimit):
+                if isinstance(exc, LocalLimit) and (isinstance(exc, NetworkBlocked) or exc.scope != "write"):
                     self.limit_until = exc.until
                 if isinstance(exc, (Restricted, LoginRequired, NetworkBlocked)):
                     self._stop_for_error(exc)
@@ -863,6 +977,8 @@ class KronbotApp(App):
             return
         self.busy = asyncio.create_task(self._check(auto, bookings_only))
     async def _check(self, auto, bookings_only=False):
+        previous_snapshot = self.agent.snapshot
+        self.previous_snapshot = previous_snapshot
         schedule_updated = False
         if not auto:
             self.bookings_stale = True
@@ -878,20 +994,28 @@ class KronbotApp(App):
                 await self.agent.check(allow_booking=auto)
                 self.stale = False
                 schedule_updated = True
+                self._show_confirmed(previous_snapshot)
+                self._render()
             self.error = ""
             if not auto or self.agent.confirmed_ids:
                 self.bookings_stale = True
+                self._render()
                 self.bookings_snapshot = await self.agent.bookings()
+                self.booking_sources = {}
                 self.bookings_owner = self.store.data["session"]["sub"]
                 self.bookings_stale = False
         except (AuthError, SportError, StateError, QueueError) as exc:
             self.error = str(exc)
+            write_limit = isinstance(exc, LocalLimit) and not isinstance(exc, NetworkBlocked) and exc.scope == "write"
             if not bookings_only:
-                self.stale = True
-            if isinstance(exc, LocalLimit):
+                schedule_updated = schedule_updated or self.agent.snapshot is not previous_snapshot
+                self.stale = not (write_limit and schedule_updated)
+                self._show_confirmed(previous_snapshot)
+            if isinstance(exc, LocalLimit) and not write_limit:
                 self.limit_until = exc.until
             if isinstance(exc, (Restricted, LoginRequired, NetworkBlocked)):
                 self._stop_for_error(exc)
+            self._render()
         finally:
             self.sport.opening_window_active = False
             if not auto and not self.stopping and self.store.data["session"]:
@@ -899,7 +1023,7 @@ class KronbotApp(App):
                     await self._refresh_sport_types()
                 except (AuthError, SportError, StateError) as exc:
                     self.error = str(exc)
-                    if isinstance(exc, LocalLimit):
+                    if isinstance(exc, LocalLimit) and (isinstance(exc, NetworkBlocked) or exc.scope != "write"):
                         self.limit_until = exc.until
                     if isinstance(exc, (Restricted, LoginRequired, NetworkBlocked)):
                         self._stop_for_error(exc)
@@ -909,14 +1033,13 @@ class KronbotApp(App):
                 try:
                     await self.sport.account_isu()
                 except (AuthError, SportError, StateError) as exc:
-                    if isinstance(exc, LocalLimit):
+                    if isinstance(exc, LocalLimit) and (isinstance(exc, NetworkBlocked) or exc.scope != "write"):
                         self.limit_until = exc.until
                     if isinstance(exc, (Restricted, LoginRequired, NetworkBlocked)):
                         self._stop_for_error(exc)
                         self.error = str(exc)
             if auto:
                 self.auto_interval = (
-                    10.0 if self.opening_active else
                     auto_delay(self.now(), 10, forced=True)
                     if self.store.data["force_limits"] else auto_delay(self.now())
                 )
@@ -963,7 +1086,7 @@ class KronbotApp(App):
         if active != self.opening_active:
             self.opening_active = active
             self._render()
-        if not active and self.now() < self.limit_until:
+        if self.now() < self.limit_until and not self.store.data["force_limits"]:
             return
         queue = self.agent.queue()
         owner = self.store.data["session"]["sub"]
@@ -975,13 +1098,19 @@ class KronbotApp(App):
             return
         if not active and not self.store.data["force_limits"] and self.last_auto is None and any(x["status"] == "waiting" for x in queue) and opening_wait(self.now()):
             return
-        interval = 10.0 if active else self.auto_interval
-        if not active and not self.store.data["force_limits"]:
-            interval = max(120.0, interval)
+        interval = 10.0 if self.store.data["force_limits"] else max(20.0, self.auto_interval)
         if self.last_auto is None or self.monotonic() - self.last_auto >= interval:
             self._start(True)
 
     def action_refresh(self):
+        if self.stopping or self.busy and not self.busy.done():
+            return
+        try:
+            self.sport.reserve_manual_refresh()
+        except (LocalLimit, StateError) as exc:
+            self.error = str(exc)
+            self._render()
+            return
         self._start(
             False, bookings_only=self.query_one(TabbedContent).active == "bookings-tab"
         )
@@ -1042,7 +1171,7 @@ class KronbotApp(App):
             self.agent.snapshot = []
         self._render()
         if logged_in:
-            self.action_refresh()
+            self._start()
         elif self.store.data["session"] is None:
             asyncio.create_task(self.action_quit_safe())
     def action_logout(self):
@@ -1215,12 +1344,15 @@ class KronbotApp(App):
         self.bookings_stale = True
         try:
             await self.agent.cancel_booking(booking)
+            self._show_cancellation(booking)
+            self._render()
             self.bookings_snapshot = await self.agent.bookings()
+            self.booking_sources = {}
             self.bookings_stale = False
             self.error = ""
         except (AuthError, SportError, StateError, QueueError) as exc:
             self.error = str(exc)
-            if isinstance(exc, LocalLimit):
+            if isinstance(exc, LocalLimit) and (isinstance(exc, NetworkBlocked) or exc.scope != "write"):
                 self.limit_until = exc.until
             if isinstance(exc, (Restricted, LoginRequired, NetworkBlocked)):
                 self._stop_for_error(exc)
@@ -1250,15 +1382,25 @@ def run():
             from .cli import _service_notice, _service_running
 
             notice = _service_notice(
-                store.directory.expanduser().absolute(), install=True
+                store.directory.expanduser().absolute(), install=True, state_locked=True
             )
             directory = store.directory.expanduser().absolute()
-            active = _service_running(directory)
+            active = not notice and _service_running(directory)
+            next_version_check = time.monotonic() + 5
+            version_notice = notice
+
+            def probe():
+                nonlocal next_version_check, version_notice
+                if time.monotonic() >= next_version_check:
+                    next_version_check = time.monotonic() + 5
+                    version_notice = _service_notice(directory, state_locked=True)
+                return not version_notice and _service_running(directory)
+
             if not active and not notice:
                 notice = "Фоновая служба остановлена или недоступна. p включает автозапись только в TUI."
             KronbotApp(
                 store, service_notice=notice, service_active=active,
-                service_probe=lambda: _service_running(directory),
+                service_probe=probe,
             ).run()
         return 0
     except StateLocked as exc:
