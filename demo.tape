@@ -19,15 +19,16 @@ Type "env -u NO_COLOR FORCE_COLOR=1 uv run --locked python scripts/demo.py"
 Enter
 Sleep 1s
 Show
-Sleep 1s
+Sleep 800ms
 Down
-Sleep 1s
+Sleep 300ms
 Enter
-Sleep 2s
+Sleep 900ms
 Tab
 Right
-Sleep 2s
+Sleep 900ms
 Right
-Sleep 2s
+Sleep 900ms
 Right
-Sleep 2s
+Right
+Sleep 900ms
