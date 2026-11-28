@@ -18,9 +18,11 @@ class SportError(Exception):
 
 
 class LocalLimit(SportError):
-    def __init__(self, until: int):
+    def __init__(self, until: int, *, scope: str = "refresh"):
         self.until = until
-        super().__init__(f"Локальное ограничение до {datetime.fromtimestamp(until).astimezone().isoformat()}.")
+        self.scope = scope
+        action = "изменения записи" if scope == "write" else "обновления расписания"
+        super().__init__(f"Локальное ограничение {action} до {datetime.fromtimestamp(until).astimezone().isoformat()}.")
 
 class NetworkBlocked(LocalLimit):
     """Действует сохранённый запрет после ответа сервера."""
@@ -99,6 +101,7 @@ class Booking:
     section_level: int
     lesson_group_id: int | None
     ends_at: datetime | None = None
+    type_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -299,18 +302,40 @@ class SportClient:
                 raise
         return isu
 
+    def reserve_manual_refresh(self):
+        self.check_blocks()
+        now = self.now()
+        previous = self.store.data["manual_refresh_at"]
+        if previous is not None and now < previous + 2:
+            raise LocalLimit(previous + 2, scope="manual")
+        self.store.data["manual_refresh_at"] = now
+        try:
+            self.store.save()
+        except Exception:
+            self.store.data["manual_refresh_at"] = previous
+            raise
+
     def reserve(self, *, enrollment=None):
         self.check_blocks()
         now = int(self.now())
-        times = [t for t in self.store.data["sport_request_times"] if t > now - 3600]
-        if not (self.store.data["force_limits"] or self.opening_window_active) and len(times) >= 60:
-            raise LocalLimit(sorted(times)[len(times) - 60] + 3600)
-        times.append(now)
-        self.store.data["sport_request_times"] = times
+        old_write_times = self.store.data["sport_write_times"]
+        old_last = self.store.data["last_enroll_at"]
+        old_status = enrollment["status"] if enrollment is not None else None
+        write_times = [t for t in old_write_times if t > now - 3600]
+        if not self.store.data["force_limits"] and len(write_times) >= 60:
+            raise LocalLimit(sorted(write_times)[len(write_times) - 60] + 3600, scope="write")
+        self.store.data["sport_write_times"] = [*write_times, now]
         if enrollment is not None:
             enrollment["status"] = "uncertain"
             self.store.data["last_enroll_at"] = now
-        self.store.save()
+        try:
+            self.store.save()
+        except Exception:
+            self.store.data["sport_write_times"] = old_write_times
+            self.store.data["last_enroll_at"] = old_last
+            if enrollment is not None:
+                enrollment["status"] = old_status
+            raise
 
     async def _request(self, method, path, *, params=None, json=None, enrollment=None, before_post=None):
         for attempt in range(2):
@@ -318,7 +343,8 @@ class SportClient:
             session = await self._ensure_session()
             if before_post is not None and not before_post():
                 raise SportError("Запись остановлена.")
-            self.reserve(enrollment=enrollment)
+            if method in ("POST", "DELETE"):
+                self.reserve(enrollment=enrollment)
             if enrollment is not None:
                 self.in_flight = enrollment["lesson_id"]
             try:
@@ -429,6 +455,9 @@ class SportClient:
                     raise ValueError()
                 ident, level = item["id"], item.get("section_level", 0)
                 group = item.get("lesson_group_id")
+                type_id = item.get("type_id")
+                if type(type_id) is not int:
+                    type_id = None
                 starts = datetime.fromisoformat(item["date"])
                 ends = (
                     datetime.fromisoformat(item["date_end"])
@@ -463,6 +492,7 @@ class SportClient:
                     level,
                     group,
                     ends,
+                    type_id,
                 )
             )
         return sorted(bookings, key=lambda item: (item.starts_at, item.id))

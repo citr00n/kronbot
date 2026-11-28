@@ -84,6 +84,44 @@ def test_legacy_session_migrates_and_is_persisted(tmp_path):
         assert store.data["session"]["refresh_token"] == "refresh"
 
 
+def test_legacy_write_budget_migrates_without_losing_queue(tmp_path):
+    from kronbot.state import empty_state
+    directory = tmp_path / "state"
+    with StateStore(directory) as store:
+        store.save()
+    legacy = empty_state()
+    del legacy["sport_write_times"]
+    del legacy["manual_refresh_at"]
+    legacy["sport_request_times"] = [123]
+    legacy["queues"]["owner"] = [{"lesson_id": 1, "section_name": "Тест",
+        "starts_at": "2030-01-01T12:00:00+03:00", "status": "waiting", "refusal_code": None}]
+    raw = json.dumps(legacy).encode()
+    if os.name == "nt":
+        import base64
+        import win32crypt
+        blob = win32crypt.CryptProtectData(raw, "kronbot state", None, None, None, 1)
+        raw = json.dumps({"version": 1, "dpapi": base64.b64encode(blob).decode()}).encode()
+    (directory / "state.json").write_bytes(raw)
+    with StateStore(directory) as store:
+        assert store.data["sport_write_times"] == []
+        assert store.data["manual_refresh_at"] is None
+        assert store.data["sport_request_times"] == [123]
+        assert store.data["queues"]["owner"][0]["lesson_id"] == 1
+        store.data["sport_write_times"].append(456)
+        store.save()
+    with StateStore(directory) as store:
+        assert store.data["sport_write_times"] == [456]
+        assert store.data["queues"]["owner"][0]["status"] == "waiting"
+
+
+@pytest.mark.parametrize("value", [None, {}, [True], [1.5], ["1"]])
+def test_invalid_write_budget_is_rejected(tmp_path, value):
+    with StateStore(tmp_path / "state") as store:
+        store.data["sport_write_times"] = value
+        with pytest.raises(StateError):
+            store.save()
+
+
 @pytest.mark.parametrize("isu", ["", "0", "１２３", "12\n", 123, True, []])
 def test_invalid_stored_isu_is_rejected(tmp_path, isu):
     with StateStore(tmp_path / "state") as store:

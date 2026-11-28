@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import tempfile
+import math
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -32,10 +33,10 @@ def state_directory() -> Path:
 
 
 def empty_state():
-    return {"version": 1, "session": None, "queues": {}, "sport_request_times": [],
+    return {"version": 1, "session": None, "queues": {}, "sport_request_times": [], "sport_write_times": [],
             "last_enroll_at": None, "blocked_until": {}, "background_paused": False,
             "ntfy": None, "force_limits": False, "forecast_reports": {},
-            "opening_window": None}
+            "opening_window": None, "manual_refresh_at": None}
 
 
 def _integer(value):
@@ -197,10 +198,14 @@ def _validate_state(data):
                 raise ValueError()
             if item["refusal_code"] is not None and not _integer(item["refusal_code"]):
                 raise ValueError()
-    times = data["sport_request_times"]
-    if not isinstance(times, list) or any(not _integer(t) for t in times):
-        raise ValueError()
+    for field in ("sport_request_times", "sport_write_times"):
+        times = data[field]
+        if not isinstance(times, list) or any(not _integer(t) for t in times):
+            raise ValueError()
     if data["last_enroll_at"] is not None and not _integer(data["last_enroll_at"]):
+        raise ValueError()
+    manual = data["manual_refresh_at"]
+    if manual is not None and (type(manual) not in (int, float) or not math.isfinite(manual)):
         raise ValueError()
     blocks = data["blocked_until"]
     if not isinstance(blocks, dict) or any(k not in {"my.itmo.ru", "id.itmo.ru"} or not _integer(v) for k, v in blocks.items()):
@@ -263,6 +268,10 @@ class StateStore:
                     outer["forecast_reports"] = {}
                 if isinstance(outer, dict) and "opening_window" not in outer:
                     outer["opening_window"] = None
+                if isinstance(outer, dict) and "sport_write_times" not in outer:
+                    outer["sport_write_times"] = []
+                if isinstance(outer, dict) and "manual_refresh_at" not in outer:
+                    outer["manual_refresh_at"] = None
                 _validate_state(outer)
                 self.data = outer
             return self

@@ -35,6 +35,22 @@ def response(result):
     return httpx.Response(200, json={"error_code": 0, "result": result})
 
 
+@pytest.mark.parametrize("value,expected", [(2, 2), (999, 999), (None, None), (True, None), ("2", None)])
+async def test_calendar_booking_type_is_optional_and_not_inferred(tmp_path, value, expected):
+    row = lesson()
+    if value is not None:
+        row["type_id"] = value
+    with StateStore(tmp_path / "state") as store:
+        session(store)
+        client = SportClient(store, transport=httpx.MockTransport(
+            lambda _: response([{"lessons": [row]}])), now=lambda: NOW)
+        try:
+            bookings = await client.bookings(START.date(), START.date())
+            assert bookings[0].type_id == expected
+        finally:
+            await client.close()
+
+
 async def test_calendar_displays_unsigned_and_range(tmp_path):
     requests = []
     def handler(request):
@@ -167,6 +183,42 @@ async def test_cancel_removes_queue_only_after_confirmed_delete(tmp_path):
         assert [item["lesson_id"] for item in store.data["queues"]["owner"]] == [102]
 
 
+async def test_cancel_write_limit_restores_queue_before_delete(tmp_path):
+    from copy import deepcopy
+    directory = tmp_path / "state"
+    calls = []
+    item = queued()
+    item["forecast"] = {
+        "bound": True, "prototype_lesson_id": 12, "section_id": 31,
+        "teacher_isu": None, "building_id": None, "room_id": None,
+        "section_level": 1, "lesson_level": None, "type_id": 2, "time_slot_id": None,
+        "prototype_starts_at": (START - timedelta(days=14)).isoformat(),
+        "prototype_ends_at": None, "predicted_ends_at": None,
+        "teacher_name": "", "room_name": "",
+    }
+    original = [item, queued(102)]
+    def handler(request):
+        calls.append(request.method)
+        return response([{"lessons": [lesson()]}])
+    with StateStore(directory) as store:
+        session(store)
+        store.data["queues"]["owner"] = deepcopy(original)
+        store.data["sport_write_times"] = [NOW] * 60
+        store.save()
+        client = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: NOW)
+        agent = Agent(store, client, now=lambda: NOW)
+        try:
+            with pytest.raises(LocalLimit):
+                await agent.cancel_booking(Booking(101, START, "Тест", "Зал", 1, 20))
+            assert calls == ["GET"]
+            assert agent.queue() == original
+        finally:
+            await client.close()
+    with StateStore(directory) as store:
+        assert store.data["queues"]["owner"] == original
+        assert store.data["sport_write_times"] == [NOW] * 60
+
+
 @pytest.mark.parametrize("failure", ["empty", "malformed", "network", "unauthorized"])
 async def test_unknown_cancel_survives_restart_without_reenrollment(tmp_path, failure):
     calls = []
@@ -253,23 +305,22 @@ async def test_group_without_id_rejected_without_side_effects(tmp_path):
             await client.close()
 
 
-async def test_cancellation_respects_persistent_request_budget(tmp_path):
+async def test_cancellation_does_not_consume_schedule_budget(tmp_path):
     calls = []
     with StateStore(tmp_path / "state") as store:
         session(store)
-        store.data["sport_request_times"] = [NOW] * 59
+        store.data["sport_request_times"] = [NOW] * 3
         store.save()
         def handler(request):
             calls.append(request)
-            return response([{"lessons": [lesson()]}])
+            return response([101] if request.method == "DELETE" else [{"lessons": [lesson()]}])
         client = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: NOW)
         agent = Agent(store, client, now=lambda: NOW)
         try:
-            with pytest.raises(LocalLimit):
-                await agent.cancel_booking(Booking(101, START, "Тест", "Зал", 1, 20))
-            assert [request.method for request in calls] == ["GET"]
-            assert agent.queue()[0]["status"] == "uncertain"
-            assert len(store.data["sport_request_times"]) == 60
+            await agent.cancel_booking(Booking(101, START, "Тест", "Зал", 1, 20))
+            assert [request.method for request in calls] == ["GET", "DELETE"]
+            assert agent.queue() == []
+            assert store.data["sport_request_times"] == [NOW] * 3
         finally:
             await client.close()
 

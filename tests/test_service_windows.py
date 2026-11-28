@@ -14,11 +14,12 @@ class MissingTask(Exception):
 
 
 @pytest.fixture
-def scheduler(monkeypatch):
+def scheduler(monkeypatch, tmp_path):
     service, folder, task = MagicMock(), MagicMock(), MagicMock()
     definition = service.NewTask.return_value
     definition.Actions.Count = 1
     definition.Actions.Item.return_value.Type = 0
+    definition.Actions.Item.return_value.Path = str(tmp_path / "kronbot.exe")
     task.Definition = definition
     task.State = 3
     folder.GetTask.side_effect = MissingTask()
@@ -49,7 +50,7 @@ def test_install_creates_interactive_logon_task_and_starts(scheduler, tmp_path):
     assert action.Arguments == subprocess.list2cmdline(["service", "run", "--state-dir", str(state)])
     assert '"' in action.Arguments
     assert definition.Settings.ExecutionTimeLimit == "PT0S"
-    assert definition.Settings.MultipleInstances == 2
+    assert definition.Settings.MultipleInstances == 1
     assert definition.Settings.DisallowStartIfOnBatteries is False
     folder.RegisterTaskDefinition.assert_called_once_with(
         windows._TASK_NAME, definition, 2, "S-1-5-21-123", None, 3, None
@@ -90,6 +91,8 @@ def test_controls_and_status(scheduler):
     task.Run.assert_called_once_with("")
     task.State = 4
     assert windows.status() == "running"
+    windows.start()
+    task.Run.assert_called_once_with("")
     windows.stop()
     task.Stop.assert_called_once_with(0)
     task.Stop.reset_mock()
@@ -166,7 +169,8 @@ def test_configured_state_dir_owned(scheduler, monkeypatch, tmp_path):
     monkeypatch.setattr(windows, "_split_arguments", parser)
 
     assert windows.configured_state_dir() == state_dir
-    parser.assert_called_once_with(arguments)
+    assert windows.configured_executable() == tmp_path / "kronbot.exe"
+    assert parser.call_count == 2
     task.Run.assert_not_called()
     task.Stop.assert_not_called()
     folder.RegisterTaskDefinition.assert_not_called()
@@ -219,3 +223,45 @@ def test_split_arguments_windows_unicode_and_quotes():
     state = Path(r"C:\Данные с пробелом\папка")
     parts = ["service", "run", "--state-dir", str(state)]
     assert windows._split_arguments(subprocess.list2cmdline(parts)) == parts
+
+
+def test_queue_restart_updates_existing_owned_task_without_changing_triggers(scheduler, monkeypatch, tmp_path):
+    _, folder, task = scheduler
+    folder.GetTask.side_effect = None
+    folder.GetTask.return_value = task
+    definition = task.Definition
+    definition.RegistrationInfo.Description = windows._MARKER
+    definition.Principal.UserId = "S-1-5-21-123"
+    definition.Principal.LogonType = 3
+    definition.Settings.Enabled = True
+    definition.Settings.MultipleInstances = 2
+    task.State = 4
+    executable = tmp_path / "kronbot.exe"
+    state = tmp_path / "state"
+    definition.Actions.Item.return_value.Arguments = "arguments"
+    monkeypatch.setattr(windows, "_split_arguments", lambda _: ["service", "run", "--state-dir", str(state)])
+
+    windows.queue_restart(executable, state)
+
+    assert definition.Settings.MultipleInstances == 1
+    folder.RegisterTaskDefinition.assert_called_once_with(
+        windows._TASK_NAME, definition, 4 | 16 | 32, "S-1-5-21-123", None, 3, None)
+    task.Run.assert_called_once_with("")
+    task.Stop.assert_not_called()
+
+
+def test_queue_restart_rejects_stopped_task(scheduler, monkeypatch, tmp_path):
+    _, folder, task = scheduler
+    folder.GetTask.side_effect = None
+    folder.GetTask.return_value = task
+    task.Definition.RegistrationInfo.Description = windows._MARKER
+    task.Definition.Principal.UserId = "S-1-5-21-123"
+    task.Definition.Principal.LogonType = 3
+    task.Definition.Settings.Enabled = True
+    task.Definition.Actions.Item.return_value.Arguments = "arguments"
+    state = tmp_path / "state"
+    monkeypatch.setattr(windows, "_split_arguments", lambda _: ["service", "run", "--state-dir", str(state)])
+    with pytest.raises(RuntimeError):
+        windows.queue_restart(tmp_path / "kronbot.exe", state)
+    task.Run.assert_not_called()
+    folder.RegisterTaskDefinition.assert_not_called()

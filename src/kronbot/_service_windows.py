@@ -101,7 +101,7 @@ def _split_arguments(arguments: str) -> list[str]:
         kernel32.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))
 
 
-def configured_state_dir() -> Path | None:
+def _configured_paths() -> tuple[Path, Path] | None:
     try:
         with _scheduler() as (_, folder, sid):
             task = _get_task(folder)
@@ -109,7 +109,11 @@ def configured_state_dir() -> Path | None:
                 return None
             if not _owned(task, sid):
                 raise _ServiceError("Имя службы занято другой задачей.")
-            arguments = task.Definition.Actions.Item(1).Arguments
+            action = task.Definition.Actions.Item(1)
+            executable = action.Path
+            if not isinstance(executable, str) or "\0" in executable or not os.path.isabs(executable):
+                raise ValueError
+            arguments = action.Arguments
             if not isinstance(arguments, str) or "\0" in arguments:
                 raise ValueError
             parts = _split_arguments(arguments)
@@ -118,13 +122,47 @@ def configured_state_dir() -> Path | None:
             state_dir = Path(parts[3])
             if not state_dir.is_absolute():
                 raise ValueError
-            return state_dir
+            return Path(executable), state_dir
     except _ServiceError as error:
         raise RuntimeError(str(error)) from None
     except Exception:
         raise RuntimeError(
             "Не удалось определить каталог состояния службы kronbot."
         ) from None
+
+
+def configured_state_dir() -> Path | None:
+    paths = _configured_paths()
+    return paths[1] if paths is not None else None
+
+
+def configured_executable() -> Path | None:
+    paths = _configured_paths()
+    return paths[0] if paths is not None else None
+
+
+def queue_restart(executable: Path, state_dir: Path) -> None:
+    """Queue one successor under Task Scheduler, without stopping the active task."""
+    try:
+        with _scheduler() as (_, folder, sid):
+            task = _require_owned(folder, sid)
+            definition = task.Definition
+            action = definition.Actions.Item(1)
+            parts = _split_arguments(action.Arguments)
+            if (task.State != 4 or not definition.Settings.Enabled
+                    or os.path.normcase(os.path.abspath(action.Path)) != os.path.normcase(os.path.abspath(executable))
+                    or len(parts) != 4 or parts[:3] != ["service", "run", "--state-dir"]
+                    or os.path.normcase(os.path.abspath(parts[3])) != os.path.normcase(os.path.abspath(state_dir))):
+                raise _ServiceError("Работающая служба не соответствует ожидаемой конфигурации.")
+            if definition.Settings.MultipleInstances != 1:
+                definition.Settings.MultipleInstances = 1  # TASK_INSTANCES_QUEUE
+                # Update only; preserve the existing ACL and suppress registration triggers.
+                task = folder.RegisterTaskDefinition(_TASK_NAME, definition, 4 | 16 | 32, sid, None, 3, None)
+            task.Run("")
+    except _ServiceError as error:
+        raise RuntimeError(str(error)) from None
+    except Exception:
+        raise RuntimeError("Не удалось поставить перезапуск службы в очередь.") from None
 
 
 def install(executable: str, state_dir: Path) -> None:
@@ -147,7 +185,7 @@ def install(executable: str, state_dir: Path) -> None:
             settings.DisallowStartIfOnBatteries = False
             settings.StopIfGoingOnBatteries = False
             settings.ExecutionTimeLimit = "PT0S"
-            settings.MultipleInstances = 2  # TASK_INSTANCES_IGNORE_NEW
+            settings.MultipleInstances = 1  # TASK_INSTANCES_QUEUE
             action = definition.Actions.Create(0)  # TASK_ACTION_EXEC
             action.Path = executable
             action.Arguments = subprocess.list2cmdline(
@@ -185,7 +223,9 @@ def uninstall() -> None:
 def start() -> None:
     try:
         with _scheduler() as (_, folder, sid):
-            _require_owned(folder, sid).Run("")
+            task = _require_owned(folder, sid)
+            if task.State != 4:
+                task.Run("")
     except _ServiceError as error:
         raise RuntimeError(str(error)) from None
     except Exception:

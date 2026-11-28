@@ -77,27 +77,72 @@ async def test_remote_restrictions_survive_restart(tmp_path, status, delay):
         await client.close()
 
 
-async def test_request_budget_persists(tmp_path):
-    from kronbot.sport import LocalLimit
+async def test_schedule_gets_are_unlimited_across_restarts(tmp_path):
     now = 1900000000
     calls = []
-    def handler(request):
-        calls.append(request)
-        return httpx.Response(200, json={"error_code": 0, "result": []})
     directory = tmp_path / "state"
     for batch in range(2):
         with StateStore(directory) as store:
             if batch == 0:
-                store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+                store.data["session"] = _session(now)
+                store.data["sport_request_times"] = [now] * 70
+                store.data["sport_write_times"] = [now] * 60
                 store.save()
-            client = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: now)
-            for _ in range(30):
+            client = SportClient(store, transport=httpx.MockTransport(
+                lambda request: calls.append(request) or httpx.Response(
+                    200, json={"error_code": 0, "result": []})), now=lambda: now)
+            for _ in range(40):
                 await client.schedule(datetime.now().date(), datetime.now().date())
-            if batch:
-                with pytest.raises(LocalLimit):
-                    await client.schedule(datetime.now().date(), datetime.now().date())
+            assert store.data["sport_write_times"] == [now] * 60
             await client.close()
-    assert len(calls) == 60
+    assert len(calls) == 80
+
+
+async def test_manual_refresh_persists_across_processes_and_clock_rollback(tmp_path):
+    import subprocess
+    import sys
+    from kronbot.sport import LocalLimit
+    now = 1900000000
+    directory = tmp_path / "state"
+    code = """
+import asyncio, sys
+from pathlib import Path
+from kronbot.sport import SportClient
+from kronbot.state import StateStore
+with StateStore(Path(sys.argv[1])) as store:
+    client = SportClient(store, now=lambda: 1900000000.25)
+    client.reserve_manual_refresh()
+    asyncio.run(client.close())
+"""
+    subprocess.run([sys.executable, "-c", code, str(directory)], check=True)
+    with StateStore(directory) as store:
+        clock = [now - 10]
+        sport = SportClient(store, now=lambda: clock[0])
+        with pytest.raises(LocalLimit) as error:
+            sport.reserve_manual_refresh()
+        assert error.value.scope == "manual" and error.value.until == now + 2.25
+        clock[0] = now + 2.24
+        with pytest.raises(LocalLimit):
+            sport.reserve_manual_refresh()
+        clock[0] = now + 2.25
+        sport.reserve_manual_refresh()
+        assert store.data["manual_refresh_at"] == now + 2.25
+        await sport.close()
+
+
+async def test_manual_refresh_save_failure_rolls_back(tmp_path, monkeypatch):
+    from kronbot.state import StateError
+    now = 1900000000
+    with StateStore(tmp_path / "state") as store:
+        store.data["manual_refresh_at"] = now - 3
+        sport = SportClient(store, now=lambda: now)
+        def fail():
+            raise StateError("synthetic")
+        monkeypatch.setattr(store, "save", fail)
+        with pytest.raises(StateError):
+            sport.reserve_manual_refresh()
+        assert store.data["manual_refresh_at"] == now - 3
+        await sport.close()
 
 
 @pytest.mark.parametrize("body,expected,code", [
@@ -179,6 +224,7 @@ async def test_401_refreshes_once_and_persists_rotation(tmp_path):
         await client.schedule(datetime.now().date(), datetime.now().date())
         assert requests == ["Bearer old-access", "Bearer new-access"]
         assert len(refreshes) == 1
+        assert store.data["sport_request_times"] == []
         await client.close()
     with StateStore(directory) as store:
         assert store.data["session"]["refresh_token"] == "new-refresh"
@@ -455,7 +501,7 @@ async def test_multiple_candidates_post_without_interval_and_preserve_refusal(tm
         await agent.check(allow_booking=True)
         assert posts == [b"[1]", b"[2]", b"[3]"]
         assert [(x["lesson_id"], x["status"], x["refusal_code"]) for x in agent.queue()] == [(1, "rejected", 137)]
-        assert len(store.data["sport_request_times"]) == 8
+        assert store.data["sport_request_times"] == []
         await sport.close()
 
 
@@ -845,22 +891,17 @@ def test_opening_window_save_failure_rolls_back(tmp_path, monkeypatch):
         assert store.data["opening_window"] is None
 
 
-async def test_opening_window_ignores_local_limit_but_not_server_block(tmp_path):
-    from kronbot.sport import LocalLimit, NetworkBlocked
+async def test_opening_window_does_not_bypass_server_block(tmp_path):
+    from kronbot.sport import NetworkBlocked
     now = 1900000000
     with StateStore(tmp_path / "state") as store:
         store.data["session"] = _session(now)
-        store.data["sport_request_times"] = [now - 1] * 60
-        sport = SportClient(store, now=lambda: now)
-        with pytest.raises(LocalLimit):
-            sport.reserve()
-        sport.opening_window_active = True
-        sport.reserve()
-        assert len(store.data["sport_request_times"]) == 61
         store.data["blocked_until"]["my.itmo.ru"] = now + 120
+        sport = SportClient(store, now=lambda: now)
+        sport.opening_window_active = True
         with pytest.raises(NetworkBlocked):
-            sport.reserve()
-        assert len(store.data["sport_request_times"]) == 61
+            sport.reserve_manual_refresh()
+        assert store.data["manual_refresh_at"] is None
         await sport.close()
 
 

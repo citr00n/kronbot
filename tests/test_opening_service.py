@@ -43,7 +43,7 @@ def prepare(directory, clock, *, waiting=True, paused=False, force=False, expire
                 "until": int(clock.wall - 1),
             }
         if full:
-            store.data["sport_request_times"] = [int(clock.wall - 100)] * 60
+            store.data["sport_request_times"] = [int(clock.wall - 10)] * 3
         store.save()
 
 
@@ -55,7 +55,7 @@ def runner(directory, clock, handler):
     )
 
 
-async def test_midnight_overrides_pending_local_limit_and_releases_lock(tmp_path):
+async def test_midnight_preserves_auto_interval_and_releases_lock(tmp_path):
     clock = Clock(MIDNIGHT - 30)
     directory = tmp_path / "state"
     prepare(directory, clock, expired=True, full=True)
@@ -68,16 +68,22 @@ async def test_midnight_overrides_pending_local_limit_and_releases_lock(tmp_path
     service = runner(directory, clock, handler)
     service.next_check = 1
     await service.cycle()
-    assert not calls
-    assert service.next_check > clock.mono + 30
+    assert calls == [MIDNIGHT - 30]
+    assert service.next_check == clock.mono + 30
     with StateStore(directory) as store:
         assert store.data["background_paused"] is False
     clock.advance(29)
     assert await service.cycle() == 1
-    assert not calls
+    assert calls == [MIDNIGHT - 30]
     clock.advance(1)
     await service.cycle()
-    assert calls == [MIDNIGHT]
+    assert calls == [MIDNIGHT - 30, MIDNIGHT]
+    clock.advance(19)
+    await service.cycle()
+    assert calls == [MIDNIGHT - 30, MIDNIGHT]
+    clock.advance(1)
+    await service.cycle()
+    assert calls == [MIDNIGHT - 30, MIDNIGHT, MIDNIGHT + 20]
     with StateStore(directory) as store:
         assert store.data["opening_window"] == {"day": "2030-01-16", "until": int(MIDNIGHT + 300)}
 
@@ -94,26 +100,26 @@ async def test_late_opening_intervals_and_return_to_normal(tmp_path):
 
     service = runner(directory, clock, handler)
     await service.cycle()
-    clock.advance(9)
+    clock.advance(19)
     await service.cycle()
     assert calls == [MIDNIGHT + 40]
     clock.advance(1)
     await service.cycle()
-    assert calls == [MIDNIGHT + 40, MIDNIGHT + 50]
-    clock.advance(289)
+    assert calls == [MIDNIGHT + 40, MIDNIGHT + 60]
+    clock.advance(279)
     await service.cycle()
     assert calls[-1] == MIDNIGHT + 339
     clock.advance(1)
     await service.cycle()
     assert len(calls) == 3
-    clock.advance(119)
+    clock.advance(19)
     await service.cycle()
-    assert calls[-1] == MIDNIGHT + 459
+    assert calls[-1] == MIDNIGHT + 359
     with StateStore(directory) as store:
         assert store.data["opening_window"]["until"] == MIDNIGHT + 340
 
 
-async def test_restart_does_not_extend_opening_and_limit_returns(tmp_path):
+async def test_restart_does_not_extend_opening_or_limit_gets(tmp_path):
     clock = Clock(MIDNIGHT + 10)
     directory = tmp_path / "state"
     prepare(directory, clock, full=True)
@@ -124,21 +130,22 @@ async def test_restart_does_not_extend_opening_and_limit_returns(tmp_path):
         return httpx.Response(200, json={"error_code": 0, "result": []})
 
     await runner(directory, clock, handler).cycle()
-    clock.advance(299)
+    assert calls == [MIDNIGHT + 10]
+    clock.advance(49)
     await runner(directory, clock, handler).cycle()
-    assert len(calls) == 2
+    assert calls == [MIDNIGHT + 10, MIDNIGHT + 59]
     clock.advance(1)
     await runner(directory, clock, handler).cycle()
-    assert len(calls) == 2
+    assert calls == [MIDNIGHT + 10, MIDNIGHT + 59, MIDNIGHT + 60]
     with StateStore(directory) as store:
         assert store.data["opening_window"] == {"day": "2030-01-16", "until": int(MIDNIGHT + 310)}
-        assert len(store.data["sport_request_times"]) == 62
+        assert store.data["sport_request_times"] == [int(MIDNIGHT)] * 3
 
 
 async def test_server_429_pauses_even_during_opening(tmp_path):
     clock = Clock(MIDNIGHT)
     directory = tmp_path / "state"
-    prepare(directory, clock, full=True)
+    prepare(directory, clock)
     calls = []
 
     def handler(request):
@@ -176,7 +183,7 @@ async def test_no_queue_or_paused_never_opens_window_or_requests(tmp_path, waiti
 async def test_forced_mode_survives_opening_expiry(tmp_path):
     clock = Clock(MIDNIGHT)
     directory = tmp_path / "state"
-    prepare(directory, clock, force=True)
+    prepare(directory, clock, force=True, full=True)
     calls = []
 
     def handler(request):
@@ -229,6 +236,9 @@ async def test_waking_after_midnight_starts_new_window_without_monotonic_advance
     service.next_check = 1
     await service.cycle()
     clock.wall = MIDNIGHT + 40
+    await service.cycle()
+    assert calls == [MIDNIGHT - 180]
+    clock.mono += 20
     await service.cycle()
     assert calls == [MIDNIGHT - 180, MIDNIGHT + 40]
     with StateStore(directory) as store:

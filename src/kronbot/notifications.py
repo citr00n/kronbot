@@ -1,6 +1,8 @@
 """Безопасная доставка коротких уведомлений ntfy."""
 
 import asyncio
+import hashlib
+import json
 from urllib.parse import urlsplit
 
 import httpx
@@ -42,17 +44,36 @@ async def send(store, message: str, *, transport=None) -> None:
         pass
 
 
-async def error(store, kind: str | None, *, transport=None) -> None:
-    """Сохранить тип ошибки до отправки; при восстановлении снять дедупликацию."""
+async def error(store, events, *, transport=None) -> None:
+    """Сохранить набор ошибок до отправки и снять дедупликацию при восстановлении."""
     config = store.data.get("ntfy")
-    if not config or config.get("last_error") == kind:
+    if not config:
         return
     previous = config.get("last_error")
-    config["last_error"] = kind
+    try:
+        old = set(json.loads(previous)) if previous and previous.startswith("[") else ({previous} if previous else set())
+    except (ValueError, TypeError):
+        old = set()
+    keyed = {}
+    for kind, section in events:
+        key = kind if section is None else kind + ":" + hashlib.sha256(section.encode("utf-8")).hexdigest()
+        keyed[key] = (kind, section)
+    current = sorted(keyed)
+    value = json.dumps(current, ensure_ascii=True) if current else None
+    if previous == value:
+        return
+    config["last_error"] = value
     try:
         store.save()
     except Exception:
         config["last_error"] = previous
         return
-    if kind is not None:
-        await send(store, "kronbot: ошибка проверки или записи. Проверьте состояние приложения.", transport=transport)
+    for key, (kind, section) in keyed.items():
+        if key not in old:
+            if kind in {"forecast_ambiguous", "forecast_incomplete"}:
+                message = f"kronbot: прогноз секции «{section}» неоднозначен или неполон"
+            elif section is not None:
+                message = f"kronbot: ошибка или неопределённый результат записи секции «{section}»"
+            else:
+                message = "kronbot: ошибка проверки или записи"
+            await send(store, message + ". Проверьте состояние приложения.", transport=transport)

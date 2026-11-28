@@ -2,10 +2,11 @@
 
 import asyncio
 import time
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 from .auth import AuthError, LoginRequired
-from .sport import Booking, HttpUnauthorized, SportError, forecast_identity
+from .sport import Booking, HttpUnauthorized, LocalLimit, SportError, clean_text, forecast_identity
 from .state import StateError
 from . import notifications
 
@@ -37,10 +38,10 @@ def opening_wait(now: float) -> float:
     tomorrow = local_now.date() + timedelta(days=1)
     midnight = datetime.combine(tomorrow, datetime.min.time(), MSK).timestamp()
     remaining = midnight - now
-    return remaining if 0 < remaining < 120 else 0.0
+    return remaining if 0 < remaining < 20 else 0.0
 
 
-def auto_delay(now: float, minimum: float = 120.0, *, forced: bool = False) -> float:
+def auto_delay(now: float, minimum: float = 0.0, *, forced: bool = False) -> float:
     """Задержка после автоцикла; форсированный режим не резервирует полночь."""
     if forced:
         return max(10.0, minimum)
@@ -48,10 +49,9 @@ def auto_delay(now: float, minimum: float = 120.0, *, forced: bool = False) -> f
     tomorrow = local_now.date() + timedelta(days=1)
     midnight = datetime.combine(tomorrow, datetime.min.time(), MSK).timestamp()
     remaining = midnight - now
-    delay = max(120.0, minimum)
-    # Когда цикл закончился менее чем за 120 секунд до полуночи, проверить
-    # ровно в полночь невозможно без нарушения обязательного интервала.
-    if delay <= remaining < delay + 120:
+    delay = max(20.0, minimum)
+    # Резервируем полночь только в пределах одного обычного интервала.
+    if delay <= remaining < 40:
         return remaining
     return delay
 
@@ -62,6 +62,10 @@ class QueueError(Exception):
 def _unbound_forecast(item):
     forecast = item.get("forecast")
     return bool(forecast and not forecast["bound"])
+
+
+def _section(item):
+    return clean_text(item["section_name"]) or "название секции не указано"
 
 
 class Agent:
@@ -76,8 +80,19 @@ class Agent:
         self._cycle_lock = asyncio.Lock()
         self.cancelling_ids = set()
         self.confirmed_ids: set[int] = set()
+        self.on_change = None
+        self.processing_id = None
         self._notification_events = []
+        self._cycle_errors = []
+        self._post_error = False
 
+
+    def _notify_change(self):
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception:
+                pass
     def queue(self):
         session = self.store.data["session"]
         if session is None:
@@ -264,10 +279,12 @@ class Agent:
                         item["lesson_id"] = lesson.id
                         forecast["bound"] = True
                         if differences:
-                            events.append("kronbot: прогноз связан с занятием; изменились: "
+                            events.append(f"kronbot: прогноз секции «{_section(item)}» связан с занятием; изменились: "
                                           + ", ".join(differences) + ".")
             if status != "matched":
                 blocked.add(id(item))
+                if status in {"ambiguous", "incomplete"}:
+                    self._cycle_errors.append((f"forecast_{status}", _section(item)))
             report = {"prototype_id": forecast["prototype_lesson_id"], "starts_at": item["starts_at"],
                       "status": status, "checked_at": int(self.now()), "real_id": real_id,
                       "differences": differences}
@@ -293,6 +310,7 @@ class Agent:
                 item["lesson_id"] = ident
                 item["forecast"]["bound"] = False
             raise
+        self._notify_change()
         self._notification_events.extend(events)
         return blocked
 
@@ -373,8 +391,9 @@ class Agent:
                 self.store.data["forecast_reports"][self.store.data["session"]["sub"]] = old_reports
             raise
         self.confirmed_ids.update(item["lesson_id"] for item in confirmed)
+        self._notify_change()
         self._notification_events.extend(
-            "kronbot: запись на занятие подтверждена." for _ in confirmed
+            f"kronbot: запись на секцию «{_section(item)}» подтверждена." for item in confirmed
         )
 
     async def bookings(self) -> list[Booking]:
@@ -442,6 +461,7 @@ class Agent:
             )
             ids = {item.id for item in affected}
             queue = self.queue()
+            original = deepcopy(queue)
             self.cancelling_ids = ids
             try:
                 existing = {item["lesson_id"]: item for item in queue
@@ -459,7 +479,11 @@ class Agent:
                     else:
                         existing[item.id]["status"] = "uncertain"
                         existing[item.id]["refusal_code"] = None
-                self.store.save()
+                try:
+                    self.store.save()
+                except StateError:
+                    queue[:] = original
+                    raise
                 protected = list(queue)
 
                 def permitted():
@@ -479,8 +503,20 @@ class Agent:
                         )
                     )
 
+                write_times = self.store.data["sport_write_times"]
                 try:
                     await self.sport.cancel_booking(selected, before_delete=permitted)
+                except LocalLimit as exc:
+                    if self.store.data["sport_write_times"] is not write_times:
+                        exc.args = ("Исход отмены неизвестен. Проверьте запись в My ITMO.",)
+                        raise
+                    queue[:] = original
+                    try:
+                        self.store.save()
+                    except StateError:
+                        queue[:] = protected
+                        raise
+                    raise
                 except (AuthError, SportError, StateError) as exc:
                     exc.args = ("Исход отмены неизвестен. Проверьте запись в My ITMO.",)
                     raise
@@ -508,12 +544,14 @@ class Agent:
     async def _check_with_notifications(self, *, allow_booking, only_lesson_id):
         # Доставка только после завершения всех решений и POST текущего цикла.
         self._notification_events = []
-        self._cycle_error = None
+        self._cycle_errors = []
+        self._post_error = False
         state_failed = False
         try:
             await self._check(allow_booking=allow_booking, only_lesson_id=only_lesson_id)
         except (SportError, AuthError) as exc:
-            self._cycle_error = type(exc).__name__
+            if not self._post_error:
+                self._cycle_errors.append((type(exc).__name__, None))
             raise
         except StateError:
             state_failed = True
@@ -525,7 +563,7 @@ class Agent:
                 # При сбое сохранения нельзя случайно сохранить незавершённое
                 # состояние очереди вместе с настройкой дедупликации.
                 if not state_failed:
-                    await notifications.error(self.store, self._cycle_error)
+                    await notifications.error(self.store, self._cycle_errors)
             except Exception:
                 pass
 
@@ -586,8 +624,8 @@ class Agent:
                         missed_forecasts.append(item)
             self.store.save()
             self._notification_events.extend(
-                "kronbot: прогноз занятия не подтвердился к началу занятия."
-                for _ in missed_forecasts
+                f"kronbot: прогноз секции «{_section(item)}» не подтвердился к началу занятия."
+                for item in missed_forecasts
             )
             candidates = []
             for item in queue:
@@ -637,20 +675,31 @@ class Agent:
                             and lesson.starts_at.timestamp() > self.now())
                 if not permitted():
                     return
+                self.processing_id = lesson.id
+                self._notify_change()
                 try:
-                    result = await self.sport.enroll(lesson.id, item, before_post=permitted)
+                    try:
+                        result = await self.sport.enroll(lesson.id, item, before_post=permitted)
+                    finally:
+                        self.processing_id = None
                 except HttpUnauthorized:
-                    self._cycle_error = "unauthorized"
+                    self._cycle_errors.append(("unauthorized", _section(item)))
+                    self._post_error = True
                     item["status"] = "waiting"
                     try:
                         self.store.save()
                     except StateError:
                         item["status"] = "uncertain"
+                        self._notify_change()
                         raise
+                    self._notify_change()
                     await self.sport.refresh()
                     return
-                except SportError:
+                except (SportError, AuthError) as exc:
                     # A reserved request remains uncertain on any unknown outcome.
+                    self._cycle_errors.append((type(exc).__name__, _section(item)))
+                    self._post_error = True
+                    self._notify_change()
                     raise
                 if result.status == "booked":
                     self._confirm(queue, {lesson.id})
@@ -663,8 +712,10 @@ class Agent:
                         self.store.save()
                     except StateError:
                         item["status"], item["refusal_code"] = "uncertain", None
+                        self._notify_change()
                         raise
+                    self._notify_change()
                     if result.status in {"uncertain", "rejected"}:
-                        self._cycle_error = result.status
+                        self._cycle_errors.append((result.status, _section(item)))
                 if only_lesson_id is not None or result.status == "uncertain":
                     return

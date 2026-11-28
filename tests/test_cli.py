@@ -56,6 +56,7 @@ async def test_queue_and_single_booking(tmp_path, capsys):
         assert not posts
         assert await run("book", "500001") == 0
         assert posts == [b"[500001]"]
+        now += 60
         assert await run("book", "500002") == 0
         assert posts == [b"[500001]", b"[500002]"]
         assert await run("queue", "add", "500003") == 0
@@ -65,6 +66,48 @@ async def test_queue_and_single_booking(tmp_path, capsys):
         assert "500003" in output and "500001" not in output and "500002" not in output
         assert await run("queue", "remove", "500003") == 0
         assert len(posts) == 2
+        await client.close()
+
+
+async def test_only_schedule_reserves_manual_refresh(tmp_path, monkeypatch):
+    from kronbot.sport import LocalLimit
+    from kronbot.state import StateError
+    clock = [1900000000.25]
+    calls = []
+    stamp = datetime.fromtimestamp(clock[0] + 86400, timezone.utc).isoformat()
+    def handler(request):
+        calls.append(request.method)
+        return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{
+            "id": 1, "date": stamp, "section_name": "Секция", "section_level": 1,
+            "type_id": 2, "available": 0, "signed": False,
+            "can_sign_in": {"can_sign_in": True},
+        }]}]})
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access",
+                                 "access_expires_at": 1900010000,
+                                 "refresh_token": None, "refresh_expires_at": None}
+        store.save()
+        client = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: clock[0])
+        async def run(*argv):
+            return await execute(parser().parse_args(list(argv)), store, client, now=lambda: clock[0])
+        assert await run("schedule") == 0
+        with pytest.raises(LocalLimit) as error:
+            await run("schedule")
+        assert error.value.scope == "manual" and error.value.until == clock[0] + 2
+        assert len(calls) == 1
+        assert await run("queue", "add", "1") == 0
+        assert len(calls) == 2
+        clock[0] += 2
+        assert await run("schedule") == 0
+        assert len(calls) == 3
+        clock[0] += 2
+        def fail_save():
+            raise StateError("synthetic")
+        monkeypatch.setattr(store, "save", fail_save)
+        with pytest.raises(StateError):
+            await run("schedule")
+        assert store.data["manual_refresh_at"] == 1900000002.25
+        assert len(calls) == 3
         await client.close()
 
 
@@ -173,13 +216,18 @@ def test_browser_install_uses_current_environment(monkeypatch):
     assert calls == [([sys.executable, "-m", "playwright", "install", "chromium"], {"shell": False, "check": False})]
 
 
-def test_service_install_and_resume(monkeypatch, tmp_path):
+def test_service_install_and_resume(monkeypatch, tmp_path, capsys):
     from types import SimpleNamespace
     from kronbot import cli
     directory = tmp_path / "state with spaces"
     calls = []
-    manager = SimpleNamespace(install=lambda exe, path: calls.append(("install", exe, path)),
-                              start=lambda: calls.append(("start",)), configured_state_dir=lambda: directory.absolute())
+
+    def install(exe, path):
+        assert "Установка фоновой службы" in capsys.readouterr().err
+        calls.append(("install", exe, path))
+
+    manager = SimpleNamespace(install=install, start=lambda: calls.append(("start",)),
+                              configured_state_dir=lambda: directory.absolute())
     monkeypatch.setattr(cli, "_service_manager", lambda: manager)
     monkeypatch.setattr(cli, "_service_executable", lambda: "/fake/kronbot")
     monkeypatch.setattr(cli, "state_directory", lambda: directory)
@@ -226,6 +274,91 @@ def test_service_notice(monkeypatch, tmp_path, status, target, expected):
     monkeypatch.setattr(cli, "_service_manager", lambda: manager)
     notice = cli._service_notice(current)
     assert expected in notice if expected else notice == ""
+
+
+@pytest.mark.parametrize("running", ["old", None])
+def test_service_version_restart_waits_for_state_lock(monkeypatch, tmp_path, running):
+    from types import SimpleNamespace
+    from kronbot import cli, service
+    from kronbot.state import StateLocked
+
+    directory = tmp_path / "state"
+    executable = tmp_path / "kronbot"
+    executable.touch()
+    calls = []
+
+    def stop():
+        with pytest.raises(StateLocked):
+            with StateStore(directory):
+                pass
+        calls.append("stop")
+
+    manager = SimpleNamespace(
+        status=lambda: "running", configured_state_dir=lambda: directory,
+        configured_executable=lambda: executable, stop=stop,
+        start=lambda: calls.append("start"),
+    )
+    monkeypatch.setattr(sys, "argv", [str(executable)])
+    monkeypatch.setattr(cli, "_service_manager", lambda: manager)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr(service, "installed_service_version", lambda _: "new")
+    monkeypatch.setattr(service, "running_service_version", lambda _: running)
+    assert cli._service_notice(directory) == ""
+    assert calls == ["stop", "start"]
+
+
+def test_service_version_skips_busy_and_foreign_installation(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from kronbot import cli, service
+
+    directory = tmp_path / "state"
+    executable = tmp_path / "kronbot"
+    executable.touch()
+    calls = []
+    manager = SimpleNamespace(
+        status=lambda: "running", configured_state_dir=lambda: directory,
+        configured_executable=lambda: executable, stop=lambda: calls.append("stop"),
+        start=lambda: calls.append("start"),
+    )
+    monkeypatch.setattr(sys, "argv", [str(executable)])
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cli, "_service_manager", lambda: manager)
+    monkeypatch.setattr(service, "installed_service_version", lambda _: "new")
+    monkeypatch.setattr(service, "running_service_version", lambda _: "old")
+    with StateStore(directory):
+        assert "занято" in cli._service_notice(directory)
+    assert calls == []
+    manager.configured_executable = lambda: tmp_path / "other" / "kronbot"
+    assert cli._service_notice(directory) == ""
+    assert calls == []
+
+
+def test_service_version_does_not_restart_up_to_date_or_incomplete(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from kronbot import cli, service
+
+    directory = tmp_path / "state"
+    executable = tmp_path / "kronbot"
+    executable.touch()
+    calls = []
+    manager = SimpleNamespace(
+        status=lambda: "running", configured_state_dir=lambda: directory,
+        configured_executable=lambda: executable, stop=lambda: calls.append("stop"),
+        start=lambda: calls.append("start"),
+    )
+    monkeypatch.setattr(sys, "argv", [str(executable)])
+    monkeypatch.setattr(cli, "_service_manager", lambda: manager)
+    monkeypatch.setattr(service, "installed_service_version", lambda _: "new")
+    monkeypatch.setattr(service, "running_service_version", lambda _: "new")
+    assert cli._service_notice(directory) == ""
+    monkeypatch.setattr(service, "installed_service_version", lambda _: None)
+    assert "не завершено" in cli._service_notice(directory)
+    snapshots = iter(("new", "newer"))
+    monkeypatch.setattr(service, "installed_service_version", lambda _: next(snapshots))
+    monkeypatch.setattr(service, "running_service_version", lambda _: "old")
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    assert "не завершено" in cli._service_notice(directory)
+    assert calls == []
 
 
 def test_tui_auto_installs_missing_service_once(monkeypatch, tmp_path):
@@ -306,6 +439,7 @@ async def test_queue_forecast_and_disambiguated_removal(tmp_path, capsys):
             "date_end": (start + timedelta(days=14, hours=1)).isoformat(),
         }
         lessons.append(target)
+        now += 2
         assert await run("schedule") == 0
         output = capsys.readouterr().out.splitlines()
         assert any(line.startswith("11  ") for line in output)
@@ -692,7 +826,8 @@ def test_limits_cli_persists_without_login_or_network(tmp_path):
     env = {**os.environ, "KRONBOT_STATE_DIR": str(tmp_path / "state")}
     result = invoke("limits", "force", input="yes\n", env=env)
     assert result.returncode == 2
-    assert "60" in result.stderr and "10 секунд" in result.stderr
+    assert "3 обновления расписания" not in result.stderr
+    assert "60 изменяющих запросов в час" in result.stderr and "10 секунд" in result.stderr
     assert "\x1b" not in result.stderr
     assert "включён" not in result.stdout
     result = invoke("limits", "force", "--confirm-risk", env=env)
@@ -700,11 +835,11 @@ def test_limits_cli_persists_without_login_or_network(tmp_path):
     assert "403/429" in result.stderr and "\x1b" not in result.stderr
     result = invoke("limits", "status", env=env)
     assert result.returncode == 0 and "включён" in result.stdout
-    assert "60" in result.stderr
+    assert "60 изменяющих запросов в час" in result.stderr
     result = invoke("logout", env=env)
-    assert result.returncode == 0 and "60" in result.stderr
+    assert result.returncode == 0 and "60 изменяющих запросов в час" in result.stderr
     result = invoke("limits", "normal", env=env)
-    assert result.returncode == 0 and "60" in result.stderr
+    assert result.returncode == 0 and "60 изменяющих запросов в час" in result.stderr
     result = invoke("limits", "status", env=env)
     assert result.returncode == 0 and "Обычные" in result.stdout
     assert not result.stderr
@@ -744,10 +879,12 @@ def test_limits_save_failure_restores_previous_value(monkeypatch, tmp_path, acti
         assert store.data["force_limits"] is initial
 
 
-@pytest.mark.parametrize(("forced", "limited", "expected"), [
-    (False, False, 120.0), (True, False, 10.0), (True, True, 300.0),
+@pytest.mark.parametrize(("forced", "limited", "opening", "expected"), [
+    (False, False, False, 20.0), (False, False, True, 20.0),
+    (False, True, True, 20.0), (True, False, False, 10.0),
+    (True, True, True, 10.0),
 ])
-async def test_watch_uses_selected_interval(monkeypatch, tmp_path, forced, limited, expected):
+async def test_watch_uses_selected_interval(monkeypatch, tmp_path, forced, limited, opening, expected):
     from kronbot import cli
     from kronbot.sport import LocalLimit
     from types import SimpleNamespace
@@ -763,7 +900,7 @@ async def test_watch_uses_selected_interval(monkeypatch, tmp_path, forced, limit
 
         async def check(self, **kwargs):
             if limited:
-                raise LocalLimit(1900000300)
+                raise LocalLimit(1900000300, scope="write")
 
     async def wait_for(awaitable, timeout):
         awaitable.close()
@@ -771,7 +908,7 @@ async def test_watch_uses_selected_interval(monkeypatch, tmp_path, forced, limit
         cancel.set()
 
     monkeypatch.setattr(cli, "Agent", FakeAgent)
-    monkeypatch.setattr(cli, "opening_window", lambda store, now: False)
+    monkeypatch.setattr(cli, "opening_window", lambda store, now: opening)
     monkeypatch.setattr(cli.asyncio, "wait_for", wait_for)
     with StateStore(tmp_path / "state") as store:
         store.data["session"] = {"sub": "owner", "access_token": "access",
@@ -785,13 +922,60 @@ async def test_watch_uses_selected_interval(monkeypatch, tmp_path, forced, limit
     assert not sport.opening_window_active
 
 
+async def test_watch_continues_reading_with_write_limit(monkeypatch, tmp_path):
+    clock = [1900000000]
+    stamp = datetime.fromtimestamp(clock[0] + 86400, timezone.utc).isoformat()
+    cancel = asyncio.Event()
+    calls, waits = [], []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/sign/schedule"):
+            if sum(path.endswith("/sign/schedule") for _, path in calls) == 2:
+                cancel.set()
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{
+                "id": 1, "date": stamp, "section_name": "Секция", "room_name": "Зал",
+                "section_level": 1, "type_id": 2, "available": 1, "signed": False,
+                "can_sign_in": {"can_sign_in": True},
+            }]}]})
+        if request.url.path.endswith("/personal/calendar"):
+            return httpx.Response(200, json={"error_code": 0, "result": []})
+        return httpx.Response(200, json={"error_code": 0, "result": {
+            "free_attempts": 1, "can_sign_in": True
+        }})
+
+    async def wait_for(awaitable, timeout):
+        awaitable.close()
+        waits.append(timeout)
+        clock[0] += timeout
+
+    monkeypatch.setattr("kronbot.cli.asyncio.wait_for", wait_for)
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access",
+                                 "access_expires_at": clock[0] + 10000, "refresh_token": None,
+                                 "refresh_expires_at": None}
+        store.data["queues"]["owner"] = [{"lesson_id": 1, "section_name": "Секция",
+                                          "starts_at": stamp, "status": "waiting",
+                                          "refusal_code": None}]
+        store.data["sport_write_times"] = [clock[0]] * 60
+        store.save()
+        client = SportClient(store, now=lambda: clock[0], transport=httpx.MockTransport(handler))
+        assert await execute(parser().parse_args(["watch"]), store, client, cancel=cancel,
+                             now=lambda: clock[0]) == 0
+        await client.close()
+        assert store.data["queues"]["owner"][0]["status"] == "waiting"
+    assert waits == [20]
+    assert sum(path.endswith("/sign/schedule") for _, path in calls) == 2
+    assert all(method != "POST" for method, _ in calls)
+
+
 @pytest.mark.parametrize("start_before_midnight", [True, False])
 async def test_watch_opening_window_and_midnight_wakeup(monkeypatch, tmp_path, capsys, start_before_midnight):
     from types import SimpleNamespace
     from kronbot import cli
 
     midnight = datetime(2030, 12, 11, tzinfo=timezone(timedelta(hours=3))).timestamp()
-    clock = [midnight - 60 if start_before_midnight else midnight + 3600]
+    clock = [midnight - 30 if start_before_midnight else midnight + 3600]
     cancel = asyncio.Event()
     cycles, waits = [], []
     sport = SimpleNamespace(opening_window_active=False)
@@ -820,13 +1004,13 @@ async def test_watch_opening_window_and_midnight_wakeup(monkeypatch, tmp_path, c
         assert await execute(parser().parse_args(["watch"]), store, sport, cancel=cancel,
                              now=lambda: clock[0]) == 0
     if start_before_midnight:
-        assert cycles == [(midnight - 60, False), (midnight, True), (midnight + 10, True)]
-        assert waits == [60, 10]
+        assert cycles == [(midnight - 30, False), (midnight, True), (midnight + 20, True)]
+        assert waits == [30, 20]
     else:
         assert [active for _, active in cycles] == [True, True, True]
-        assert waits == [10, 10]
+        assert waits == [20, 20]
     assert not sport.opening_window_active
-    assert capsys.readouterr().err.count("локальный лимит") == 1
+    assert "локальный лимит" not in capsys.readouterr().err
 
 
 async def test_watch_opening_window_expires_and_is_not_reopened(monkeypatch, tmp_path):
@@ -844,7 +1028,7 @@ async def test_watch_opening_window_expires_and_is_not_reopened(monkeypatch, tmp
             return store.data["queues"]["owner"]
         async def check(self, **kwargs):
             cycles.append(sport.opening_window_active)
-            if len(cycles) == 32:
+            if len(cycles) == 17:
                 cancel.set()
     async def wait_for(awaitable, timeout):
         awaitable.close()
@@ -861,6 +1045,5 @@ async def test_watch_opening_window_expires_and_is_not_reopened(monkeypatch, tmp
                                           "refusal_code": None}]
         assert await execute(parser().parse_args(["watch"]), store, sport, cancel=cancel,
                              now=lambda: clock[0]) == 0
-    assert cycles == [True] * 30 + [False, False]
-    assert waits[:30] == [10] * 30
-    assert waits[30] == 120
+    assert cycles == [True] * 15 + [False, False]
+    assert waits == [20] * 16

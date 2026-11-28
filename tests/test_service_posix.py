@@ -165,6 +165,7 @@ def test_configured_state_dir_reads_owned_definition_without_manager(kind, manag
     monkeypatch.setattr(service, "_platform", lambda: kind)
     path = service._path(kind)
     assert service.configured_state_dir() is None
+    assert service.configured_executable() is None
     state = tmp_path / 'папка с пробелом "кавычки" %n $HOME \\x41 \\ \u2028'
     if kind == "systemd":
         state = state / "control\n\t\x01\x7f"
@@ -172,6 +173,7 @@ def test_configured_state_dir_reads_owned_definition_without_manager(kind, manag
     path.write_bytes(service._definition(kind, str(tmp_path / "программа % $ \\x41"), state))
     before = path.read_bytes()
     assert service.configured_state_dir() == state
+    assert service.configured_executable() == tmp_path / "программа % $ \\x41"
     assert path.read_bytes() == before
     assert manager == []
 

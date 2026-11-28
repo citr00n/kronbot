@@ -40,6 +40,78 @@ async def test_startup_read_only_refresh(tmp_path):
             assert not app.auto
         await client.close()
 
+async def test_header_title_and_manual_refresh_cooldown(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from textual.widgets import Header
+    from kronbot.state import StateError
+
+    clock = {"now": 1900000000}
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": clock["now"] + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: clock["now"])
+        app.agent.check = AsyncMock()
+        app.agent.bookings = AsyncMock(return_value=[])
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            header = app.query_one(Header)
+            assert header.display and header.region.height > 0 and header.screen_title == "kronbot"
+            assert store.data["manual_refresh_at"] is None
+            table = app.query_one("#schedule", DataTable)
+            table.focus()
+            await pilot.press("r")
+            await pilot.pause()
+            assert app.agent.check.await_count == 2
+            assert store.data["manual_refresh_at"] == clock["now"]
+            await pilot.press("r")
+            await pilot.pause()
+            assert app.agent.check.await_count == 2
+            assert "ограничение" in app.error and str(datetime.fromtimestamp(clock["now"] + 2).astimezone().year) in app.error
+            app.auto = True
+            app._start(True)
+            await app.busy
+            assert app.agent.check.await_count == 3
+            assert store.data["manual_refresh_at"] == clock["now"]
+            clock["now"] += 2
+            await pilot.press("r")
+            await pilot.pause()
+            assert app.agent.check.await_count == 4
+            assert store.data["manual_refresh_at"] == clock["now"]
+            clock["now"] += 2
+            def fail_save():
+                raise StateError("Ошибка сохранения")
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "save", fail_save)
+                await pilot.press("r")
+                await pilot.pause()
+            assert app.agent.check.await_count == 4
+            assert store.data["manual_refresh_at"] == clock["now"] - 2
+            assert "Ошибка сохранения" in app.error
+        await app.sport.close()
+
+
+async def test_manual_refresh_while_busy_does_not_reserve(tmp_path):
+    from unittest.mock import AsyncMock
+
+    now = 1900000000
+    entered, release = asyncio.Event(), asyncio.Event()
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: now)
+        async def pending(*, allow_booking):
+            entered.set()
+            await release.wait()
+        app.agent.check = AsyncMock(side_effect=pending)
+        app.agent.bookings = AsyncMock(return_value=[])
+        async with app.run_test(size=(80, 24)) as pilot:
+            await entered.wait()
+            app.query_one("#schedule", DataTable).focus()
+            await pilot.press("r", "r")
+            assert store.data["manual_refresh_at"] is None
+            assert app.agent.check.await_count == 1
+            release.set()
+            await app.busy
+        await app.sport.close()
+
 
 async def test_queue_and_auto_booking(tmp_path):
     clock = {"wall": 1900000000, "mono": 0, "available": 0}
@@ -218,10 +290,12 @@ async def test_bookings_confirmation_and_account_isolation(tmp_path):
             await pilot.press("x")
             assert isinstance(app.screen, ConfirmScreen)
             assert "всю группу" in app.screen.message
+            app.agent.bookings.return_value = [booking]
             await pilot.click("#yes")
             await pilot.pause()
             app.agent.cancel_booking.assert_awaited_once_with(group)
-            assert app._selected(table) == "43"
+            assert app._selected(table) == "42"
+            assert table.row_count == 1 and [item.id for item in app.bookings_snapshot] == [42]
             store.data["session"]["sub"] = "another"
             app._render()
             assert app.bookings_snapshot == []
@@ -301,7 +375,7 @@ def test_tui_run_installs_service_before_opening_app(monkeypatch, tmp_path):
     from kronbot import cli, tui
     calls = []
     monkeypatch.setenv("KRONBOT_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(cli, "_service_notice", lambda path, *, install: calls.append((path, install)) or "Служба недоступна")
+    monkeypatch.setattr(cli, "_service_notice", lambda path, *, install=False, state_locked=False: calls.append((path, install)) or "Служба недоступна")
     monkeypatch.setattr(cli, "_service_running", lambda path: False)
     class FakeApp:
         def __init__(self, store, *, service_notice, service_active, service_probe):
@@ -398,15 +472,15 @@ async def test_auto_cycle_reserves_midnight(tmp_path, monkeypatch):
             await pilot.pause()
             await pilot.press("p")
             await pilot.pause()
-            assert app.auto_interval == 180
+            assert app.auto_interval == 20
             assert app.agent.check.await_count == 2
-            clock["mono"] = 120
-            clock["wall"] = midnight - 60
+            clock["mono"] = 19
+            clock["wall"] = midnight - 161
             app._tick()
             await pilot.pause()
             assert app.agent.check.await_count == 2
-            clock["mono"] = 180
-            clock["wall"] = midnight
+            clock["mono"] = 20
+            clock["wall"] = midnight - 160
             app._tick()
             await pilot.pause()
             assert app.agent.check.await_count == 3
@@ -417,7 +491,7 @@ async def test_first_auto_cycle_waits_for_midnight_but_manual_refresh_does_not(t
     from unittest.mock import AsyncMock
     from kronbot.agent import MSK
 
-    midnight = datetime(2030, 3, 20, 0, 0, tzinfo=MSK).timestamp()
+    midnight = int(datetime(2030, 3, 20, 0, 0, tzinfo=MSK).timestamp())
     monkeypatch.setattr("kronbot.tui.opening_window", lambda store, now: now >= midnight)
     clock = {"wall": midnight - 5, "mono": 0}
     with StateStore(tmp_path / "state") as store:
@@ -428,12 +502,15 @@ async def test_first_auto_cycle_waits_for_midnight_but_manual_refresh_does_not(t
         app.agent.bookings = AsyncMock(return_value=[])
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
+            await app.busy
             await pilot.press("p")
             await pilot.pause()
             assert app.agent.check.await_count == 1
             app.action_refresh()
+            await app.busy
             await pilot.pause()
             assert app.agent.check.await_count == 2
+            assert store.data["manual_refresh_at"] == clock["wall"]
             clock["wall"] = midnight
             clock["mono"] = 5
             app._tick()
@@ -479,9 +556,10 @@ async def test_automatic_forecast_rows_and_selection(tmp_path):
             assert table.row_count == 3
             assert [table.coordinate_to_cell_key((row, 0)).row_key.value for row in range(3)] == ["42", "44", "forecast:42"]
             row = table.get_row("forecast:42")
-            assert "прототип" in str(row[0]) and "Прогноз" in str(row[2])
-            assert str(row[1]) == (start + timedelta(days=14)).astimezone(MSK).strftime("%d.%m %H:%M")
-            assert str(row[4]) == str(row[5]) == "Неизвестно"
+            assert str(row[0]) == str(prototype.id) and str(row[1]) == f"~ {prototype.section_name}"
+            assert str(row[2]) == (start + timedelta(days=14)).astimezone(MSK).strftime("%d.%m %H:%M")
+            assert str(row[3]) == "Свободное посещение"
+            assert str(row[5]) == "Неизвестно"
             table.focus()
             table.move_cursor(row=2)
             await pilot.press("enter")
@@ -656,6 +734,9 @@ async def test_forecast_row_adds_future_lesson(tmp_path):
             assert item["forecast"]["bound"] is False
             assert datetime.fromisoformat(item["starts_at"]) == starts + timedelta(days=14)
             assert "прогноз" in str(app.query_one("#queue", DataTable).get_row("10:forecast")[-1]).lower()
+            report = app.query_one("#forecasts", DataTable).get_row(f"10:{item['starts_at']}")
+            assert "не проверен" in str(report[2]) and str(report[3]) == "—"
+            assert "Ожидает" in str(table.get_row("forecast:10")[-1])
             table.move_cursor(row=table.get_row_index("10"))
             await pilot.press("enter")
             queue = app.query_one("#queue", DataTable)
@@ -669,6 +750,7 @@ async def test_forecast_row_adds_future_lesson(tmp_path):
             app.action_remove()
             assert len(app.agent.queue()) == 1 and app.agent.queue()[0].get("forecast")
             app._remove("10:forecast", True)
+            assert not str(table.get_row("forecast:10")[-1])
             assert not app.agent.queue()
         await app.sport.close()
 
@@ -1020,7 +1102,7 @@ async def test_force_limits_confirmation_persistence_and_visibility(tmp_path):
             assert isinstance(app.screen, ForceLimitsScreen)
             assert app.screen.focused == app.screen.query_one("#no", Button)
             disclaimer = str(app.screen.query_one("#force-disclaimer", Static).render())
-            for phrase in ("60", "10 секунд", "120", "фоновую службу", "403/429"):
+            for phrase in ("повышенная частота", "последствиям для аккаунта", "Квоты на GET расписания нет", "60 изменяющих", "POST/DELETE", "10 секунд", "20", "фоновую службу", "403/429", "защита неопределённого исхода"):
                 assert phrase in disclaimer
             assert app.screen.query_one("#no").region.bottom <= 24
             await pilot.press("escape")
@@ -1037,7 +1119,7 @@ async def test_force_limits_confirmation_persistence_and_visibility(tmp_path):
             await pilot.click("#yes")
             await pilot.pause()
             assert store.data["force_limits"]
-            assert app.limit_until == 0
+            assert app.limit_until == now + 3600
             assert store.data["blocked_until"]["my.itmo.ru"] == now + 300
             assert app.error == "Серверная блокировка"
             app.action_pause()
@@ -1207,12 +1289,12 @@ async def test_forecast_diagnostics_scroll_and_focus_at_80x24(tmp_path):
         await app.sport.close()
 
 
-async def test_opening_window_preempts_deadline_and_preserves_ten_second_interval(tmp_path, monkeypatch):
+async def test_opening_window_respects_limit_and_twenty_second_interval(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
     from textual.widgets import Static
     from kronbot.agent import MSK
 
-    midnight = datetime(2030, 3, 20, tzinfo=MSK).timestamp()
+    midnight = int(datetime(2030, 3, 20, tzinfo=MSK).timestamp())
     clock = {"wall": midnight - 60, "mono": 60}
     monkeypatch.setattr("kronbot.tui.opening_window", lambda store, now: midnight <= now < midnight + 300)
     with StateStore(tmp_path / "state") as store:
@@ -1228,29 +1310,34 @@ async def test_opening_window_preempts_deadline_and_preserves_ten_second_interva
             await pilot.pause()
             await pilot.press("p")
             await pilot.pause()
-            app.limit_until = midnight + 1000
+            count = len(flags)
+            app.limit_until = midnight + 1
             clock.update(wall=midnight, mono=120)
             app._tick()
             await pilot.pause()
-            assert flags[-1] == (True, True)
-            assert not app.sport.opening_window_active
-            assert app.query_one("#opening-warning", Static).display
-            count = len(flags)
-            clock.update(wall=midnight + 9, mono=129)
-            app._tick()
-            await pilot.pause()
             assert len(flags) == count
-            clock.update(wall=midnight + 10, mono=130)
+            assert app.query_one("#opening-warning", Static).display
+            clock.update(wall=midnight + 1, mono=121)
             app._tick()
             await pilot.pause()
             assert len(flags) == count + 1 and flags[-1] == (True, True)
-            clock.update(wall=midnight + 300, mono=420)
+            assert not app.sport.opening_window_active
+            clock.update(wall=midnight + 20, mono=140)
             app._tick()
             await pilot.pause()
             assert len(flags) == count + 1
+            clock.update(wall=midnight + 21, mono=141)
+            app._tick()
+            await pilot.pause()
+            assert len(flags) == count + 2
+            clock.update(wall=midnight + 300, mono=420)
+            app._tick()
+            await pilot.pause()
+            await app.busy
             assert not app.query_one("#opening-warning", Static).display
             await pilot.press("r")
             await pilot.pause()
+            assert store.data["manual_refresh_at"] == clock["wall"]
             assert flags[-1] == (False, False)
         await app.sport.close()
 
@@ -1311,4 +1398,300 @@ async def test_opening_window_stops_on_server_block(tmp_path, monkeypatch):
             await pilot.press("p")
             await pilot.pause()
             assert not app.auto and app.agent.check.await_count == 1
+        await app.sport.close()
+
+
+async def test_confirmed_projection_appears_before_bookings_response_and_survives_error(tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from textual.widgets import TabbedContent
+    from kronbot.sport import Lesson, SportError
+
+    now = 1900000000
+    lesson = Lesson(42, "Бег", "Зал", datetime.fromtimestamp(now + 86400, timezone.utc),
+                    1, 2, 1, False, False, True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    notification_entered, notification_release = asyncio.Event(), asyncio.Event()
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: now)
+        app.agent.check = AsyncMock()
+        app.agent.bookings = AsyncMock(return_value=[])
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.agent.snapshot = [lesson]
+            app.agent.add(lesson)
+            app._render()
+            async def confirmed(*, allow_booking):
+                app.agent._confirm(app.agent.queue(), {42})
+                notification_entered.set()
+                await notification_release.wait()
+            async def pending():
+                entered.set()
+                await release.wait()
+                raise SportError("Календарь недоступен")
+            app.agent.check.side_effect = confirmed
+            app.agent.bookings.side_effect = pending
+            app._start()
+            await notification_entered.wait()
+            assert app.agent.queue() == []
+            assert "✓" in str(app.query_one("#schedule", DataTable).get_row("42")[1])
+            row = app.query_one("#bookings", DataTable).get_row("42")
+            assert "Подтверждено" in str(row[4])
+            assert app.bookings_stale
+            assert not app.busy.done()
+            notification_release.set()
+            await entered.wait()
+            release.set()
+            await app.busy
+            assert app.bookings_stale and "Календарь недоступен" in app.error
+            app.query_one(TabbedContent).active = "bookings-tab"
+            assert app.query_one("#bookings", DataTable).get_row("42")
+            app.agent.bookings.side_effect = None
+            app.agent.bookings.return_value = []
+            app.action_refresh()
+            await app.busy
+            assert app.bookings_snapshot == [] and not app.bookings_stale
+        await app.sport.close()
+
+
+async def test_cancel_projection_before_booking_refresh_and_failed_cancel(tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from kronbot.sport import Booking, Lesson, SportError
+
+    now = 1900000000
+    start = datetime.fromtimestamp(now + 86400, timezone.utc)
+    booking = Booking(42, start, "Бег", "Зал", 1, None, type_id=2)
+    lesson = Lesson(42, "Бег", "Зал", start, 1, 2, 1, True, False, False)
+    entered, release = asyncio.Event(), asyncio.Event()
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: now)
+        app.agent.check = AsyncMock()
+        app.agent.bookings = AsyncMock(return_value=[booking])
+        app.agent.cancel_booking = AsyncMock(side_effect=SportError("Исход неизвестен"))
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.agent.snapshot = [lesson]
+            await app._cancel_booking(booking)
+            assert app.bookings_snapshot == [booking] and app.bookings_stale
+            assert app.agent.snapshot[0].signed
+            app.agent.cancel_booking.side_effect = None
+            async def pending():
+                entered.set()
+                await release.wait()
+                return []
+            app.agent.bookings.side_effect = pending
+            task = asyncio.create_task(app._cancel_booking(booking))
+            await entered.wait()
+            assert app.bookings_snapshot == []
+            assert not app.agent.snapshot[0].signed and app.stale
+            release.set()
+            await task
+            assert not app.bookings_stale
+        await app.sport.close()
+
+
+async def test_schedule_colors_and_six_character_ids(tmp_path):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from textual.widgets import Static
+    from kronbot.sport import Lesson
+
+    now = 1900000000
+    start = datetime.fromtimestamp(now + 86400, timezone.utc)
+    available = Lesson(123456, "Бег", "Зал", start, 1, 2, 3, False, False, True,
+                       section_id=1)
+    lessons = [
+        available,
+        replace(available, id=123457, section_id=2, available=0),
+        replace(available, id=123458, section_id=3, can_sign_in=False),
+        replace(available, id=123459, section_id=4, signed=True),
+        replace(available, id=123460, section_id=5, intersection=True),
+    ]
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: now)
+        app.agent.check = AsyncMock()
+        app.agent.bookings = AsyncMock(return_value=[])
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.agent.snapshot = lessons
+            app._render()
+            table = app.query_one("#schedule", DataTable)
+            assert list(table.columns.values())[0].width == 6
+            assert str(table.get_row("123456")[0]) == "123456"
+            assert table.get_row("123456")[1].style == "green"
+            assert table.get_row("123457")[1].style == "red"
+            assert table.get_row("123458")[1].style == "red"
+            assert table.get_row("123459")[1].style == "green"
+            assert "✓" in str(table.get_row("123459")[1])
+            assert "!" in str(table.get_row("123460")[1])
+            forecast = table.get_row("forecast:123456")
+            assert str(forecast[0]) == "123456"
+            assert str(forecast[1]) == "~ Бег" and forecast[1].style == "yellow"
+            legend = str(app.query_one("#schedule-legend", Static).render())
+            assert all(word in legend for word in ("Зелёный", "жёлтый", "красный", "✓", "~", "!"))
+        await app.sport.close()
+
+
+async def test_schedule_type_filter_names_reset_and_scroll(tmp_path):
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+    from textual.widgets import Input, Select
+    from kronbot.sport import Lesson
+
+    now = 1900000000
+    start = datetime.fromtimestamp(now + 86400, timezone.utc)
+    types = [1, 2, 5, 6, 7, 8, None, 99]
+    lessons = [
+        Lesson(i + 1, f"Секция {i}", "Зал", start, 1, types[i % len(types)],
+               1, False, False, True, section_id=i + 1, lesson_level=1,
+               building_id=2, room_id=3, time_slot_id=4, teacher_isu=5,
+               ends_at=start + timedelta(hours=1))
+        for i in range(32)
+    ]
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: now)
+        app.agent.check = AsyncMock()
+        app.agent.bookings = AsyncMock(return_value=[])
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.agent.snapshot = lessons
+            app._render()
+            table = app.query_one("#schedule", DataTable)
+            await pilot.pause()
+            assert [str(table.get_row(str(i + 1))[3]) for i in range(8)] == [
+                "Открытое занятие", "Свободное посещение", "Отработка",
+                "Сдача нормативов", "Экстернат", "Дополнительное занятие",
+                "Неизвестный тип", "Неизвестный тип",
+            ]
+            assert [str(column.label) for column in table.columns.values()] == [
+                "ID", "Секция", "МСК", "Тип занятия", "Зал", "Места", "Очередь"
+            ]
+            assert list(table.columns.values())[0].width == 6
+            assert list(table.columns.values())[2].width == 11
+            assert list(table.columns.values())[1].width == len("~ Секция 31")
+            assert str(table.get_row("forecast:2")[3]) == "Свободное посещение"
+            assert len(str(table.get_row("forecast:2")[2])) == 11
+            table.focus()
+            table.move_cursor(row=table.get_row_index("forecast:26"))
+            await pilot.pause()
+            scroll = table.scroll_y
+            assert scroll > 0
+            app._render()
+            await pilot.pause()
+            assert app.focused is table and app._selected(table) == "forecast:26" and table.scroll_y == scroll
+            select = app.query_one("#lesson-type", Select)
+            select.value = "unknown"
+            await pilot.pause()
+            assert table.row_count == 8
+            assert all(str(table.get_row_at(i)[3]) == "Неизвестный тип" for i in range(8))
+            select.value = "6"
+            await pilot.pause()
+            assert table.row_count == 8 and str(table.get_row("forecast:4")[3]) == "Сдача нормативов"
+            app.query_one("#filter-search", Input).value = "Секция 3"
+            await pilot.pause()
+            assert {table.coordinate_to_cell_key((i, 0)).row_key.value for i in range(table.row_count)} == {"4", "forecast:4"}
+            assert list(table.columns.values())[1].width == len("~ Секция 3")
+            await pilot.click("#filter-clear")
+            await pilot.pause()
+            assert select.value == "all" and table.row_count == 40
+            assert app._selected(table) == "forecast:26" and table.scroll_y == scroll
+        await app.sport.close()
+
+
+async def test_in_flight_and_uncertain_result_render_before_notification(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from kronbot.sport import Enrollment, Lesson
+
+    now = 1900000000
+    lesson = Lesson(42, "Бег", "Зал", datetime.fromtimestamp(now + 86400, timezone.utc),
+                    1, 2, 1, False, False, True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    notifying, finish = asyncio.Event(), asyncio.Event()
+    async def delayed_notification(*args):
+        notifying.set()
+        await finish.wait()
+    monkeypatch.setattr("kronbot.agent.notifications.error", delayed_notification)
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: now)
+        app.sport.schedule = AsyncMock(return_value=[lesson])
+        app.sport.calendar_ids = AsyncMock(return_value=set())
+        app.sport.can_spend_attempt = AsyncMock(return_value=True)
+        app.agent.bookings = AsyncMock(return_value=[])
+        async def enroll(ident, item, before_post):
+            item["status"] = "uncertain"
+            store.save()
+            entered.set()
+            await release.wait()
+            return Enrollment("uncertain")
+        app.sport.enroll = AsyncMock(side_effect=enroll)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await notifying.wait()
+            finish.set()
+            await pilot.pause()
+            notifying.clear()
+            finish.clear()
+            app.agent.add(lesson)
+            app.auto = True
+            app.agent.booking_enabled = True
+            app._start(auto=True)
+            await entered.wait()
+            row = app.query_one("#queue", DataTable).get_row("42:lesson")
+            assert "Обрабатывается" in str(row[3])
+            assert not app.bookings_snapshot
+            release.set()
+            await notifying.wait()
+            row = app.query_one("#queue", DataTable).get_row("42:lesson")
+            assert "Проверьте в My ITMO" in str(row[3])
+            assert not app.bookings_snapshot and not app.busy.done()
+            finish.set()
+            await app.busy
+        await app.sport.close()
+
+
+async def test_write_limit_keeps_schedule_fresh_and_allows_next_auto_read(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from kronbot.sport import Lesson, LocalLimit
+
+    now = 1900000000
+    clock = {"wall": now, "mono": 0}
+    lesson = Lesson(42, "Бег", "Зал", datetime.fromtimestamp(now + 86400, timezone.utc),
+                    1, 2, 1, False, False, True)
+    monkeypatch.setattr("kronbot.tui.opening_window", lambda store, now: False)
+    monkeypatch.setattr("kronbot.tui.opening_wait", lambda now: 0)
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: clock["wall"], monotonic=lambda: clock["mono"])
+        app.agent.bookings = AsyncMock(return_value=[])
+        async def check(*, allow_booking):
+            app.agent.snapshot = [lesson]
+            if allow_booking:
+                raise LocalLimit(now + 3600, scope="write")
+        app.agent.check = AsyncMock(side_effect=check)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.agent.add(lesson)
+            app.auto = True
+            app.agent.booking_enabled = True
+            app._start(auto=True)
+            await app.busy
+            assert not app.stale
+            assert app.limit_until == 0
+            assert str(LocalLimit(now + 3600, scope="write")) == app.error
+            assert app.query_one("#schedule", DataTable).get_row("42")
+            count = app.agent.check.await_count
+            clock.update(wall=now + 19, mono=19)
+            app._tick()
+            assert app.agent.check.await_count == count
+            clock.update(wall=now + 20, mono=20)
+            app._tick()
+            await app.busy
+            assert app.agent.check.await_count == count + 1
+            assert not app.stale and app.limit_until == 0
         await app.sport.close()
