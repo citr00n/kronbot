@@ -10,25 +10,43 @@ from textual.widgets import DataTable
 
 import kronbot.tui as tui
 from kronbot.agent import MSK
-from kronbot.sport import Booking, Lesson, SportClient
+from kronbot.sport import Lesson, SportClient
 from kronbot.state import StateStore
 
 
 def main():
     now = datetime(2030, 3, 18, 12, tzinfo=MSK)
     lessons = []
-    for index, (name, room, hour, places) in enumerate((
-        ("Плавание", "Бассейн", 18, 3),
-        ("Бадминтон", "Спортивный зал", 17, 2),
-        ("Йога", "Зал 2", 19, 0),
+    for index, (name, room, hour, places, kind) in enumerate((
+        ("Плавание", "Бассейн", 18, 3, 2),
+        ("Бадминтон", "Спортивный зал", 17, 2, 6),
+        ("Йога", "Зал 2", 19, 0, 7),
     ), start=1):
         start = (now + timedelta(days=index)).replace(hour=hour, minute=0)
         lessons.append(Lesson(
-            500000 + index, name, room, start, 1, 2, places, False, False, True,
+            500000 + index, name, room, start, 1, kind, places, False, False, True,
             section_id=index, lesson_level=1, building_id=1, room_id=index,
             time_slot_id=index, teacher_isu=1000 + index,
             ends_at=start + timedelta(hours=1), capacity=20,
         ))
+
+    booking_start = (now + timedelta(days=5)).replace(hour=18)
+    booking = {
+        "id": 500004, "date": booking_start.isoformat(),
+        "section_name": "Волейбол", "room_name": "Зал 1", "section_level": 1,
+    }
+    booked = True
+
+    def handle(request):
+        nonlocal booked
+        if request.method == "GET" and request.url.path.endswith("/personal/calendar"):
+            return httpx.Response(200, json={"error_code": 0, "result": [
+                {"lessons": [booking] if booked else []}
+            ]})
+        if request.method == "DELETE" and request.url.path.endswith("/sign/schedule/lessons"):
+            booked = False
+            return httpx.Response(200, json={"error_code": 0, "result": [booking["id"]]})
+        return httpx.Response(503)
 
     with tempfile.TemporaryDirectory(prefix="kronbot-demo-") as directory:
         with StateStore(Path(directory) / "state") as store:
@@ -37,7 +55,7 @@ def main():
                 "access_expires_at": int((now + timedelta(days=1)).timestamp()),
                 "refresh_token": None, "refresh_expires_at": None,
             }
-            transport = httpx.MockTransport(lambda request: httpx.Response(503))
+            transport = httpx.MockTransport(handle)
             sport = SportClient(store, now=now.timestamp, transport=transport)
             sport.sport_types = AsyncMock(return_value=[])
             sport.account_isu = AsyncMock(return_value=None)
@@ -52,10 +70,6 @@ def main():
                 return None
 
             app.agent.check = refresh
-            app.agent.bookings = AsyncMock(return_value=[
-                Booking(500004, (now + timedelta(days=5)).replace(hour=18),
-                        "Волейбол", "Зал 1", 1, None),
-            ])
             app._check_update = no_update
             app.run()
 
