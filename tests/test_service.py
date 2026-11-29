@@ -16,7 +16,7 @@ def session(now):
 
 def lesson(ident, stamp, available):
     return {"id": ident, "date": stamp, "section_name": "Секция", "room_name": "Зал", "section_level": 1,
-            "type_id": 2, "available": available, "signed": False, "can_sign_in": {"can_sign_in": True}}
+            "type_id": 2, "available": available, "limit": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}
 
 
 async def test_service_releases_lock_and_books_new_queue_items(tmp_path):

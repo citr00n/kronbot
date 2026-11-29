@@ -20,12 +20,30 @@ from .auth import AuthError, ItmoAuth, LoginRequired, Restricted
 from .browser import BrowserError
 from .login_guides import LOGIN_GUIDE
 from .notifications import validate_url
-from .sport import Booking, LocalLimit, NetworkBlocked, SportClient, SportError, clean_text, forecast_prototypes
+from .sport import Booking, LocalLimit, NetworkBlocked, SportClient, SportError, clean_text, forecast_prototypes, is_bookable
 from .state import StateError, StateLocked, StateStore
 from .updates import check_update
 
 STATUSES = {"waiting": "Ожидает", "uncertain": "Проверьте в My ITMO", "booked": "Записан", "rejected": "Отказ", "expired": "Истекло"}
 BOOKING_TYPES = {1: "Открытое занятие", 2: "Свободное посещение", 5: "Отработка", 6: "Сдача нормативов", 7: "Экстернат", 8: "Дополнительное занятие"}
+
+
+def _lesson_category(lesson):
+    """Группировка по типу занятия и уровню секции My ITMO."""
+    if lesson.type_id == 7:
+        return "Экстернат"
+    if lesson.type_id in (5, 8):
+        return "Специальные занятия"
+    if lesson.section_level in (2, 3, 4):
+        return "Секции"
+    if lesson.section_level == 1:
+        return "Свободное посещение"
+    return "Неизвестно"
+
+
+LESSON_CATEGORIES = (
+    "Свободное посещение", "Секции", "Экстернат", "Специальные занятия", "Неизвестно",
+)
 
 FORECAST_STATUSES = {
     "not_checked": "Ещё не проверен",
@@ -369,16 +387,19 @@ class KronbotApp(App):
                         value="all", allow_blank=False, id="lesson-type",
                     )
                 with Horizontal(id="filter-options"):
-                    yield Select([("Запись: любая", "all"), ("Запись: да", "yes"), ("Запись: нет", "no")], value="all", allow_blank=False, id="filter-sign")
-                    yield Select([("Места: любые", "all"), ("Места: есть", "yes"), ("Места: нет", "no")], value="all", allow_blank=False, id="filter-places")
+                    yield Select([("Статус: все", "all"), ("Можно записаться", "bookable"), ("Запись недоступна", "unavailable"), ("Есть места", "places"), ("Прогноз", "forecast")], value="all", allow_blank=False, id="filter-status")
+                    yield Select(
+                        [("Все категории", "all")] + [(category, category) for category in LESSON_CATEGORIES],
+                        value="all", allow_blank=False, id="filter-category",
+                    )
                     yield Select([("Время: любое", "all"), ("До 12:00", "morning"), ("12:00–17:59", "day"), ("С 18:00", "evening")], value="all", allow_blank=False, id="filter-time")
                     yield Button("Сброс", id="filter-clear")
                 yield Static("", id="date-filter", markup=False)
                 yield Static(
                     Text.assemble(
-                        ("Зелёный — доступно или ✓ записан", "green"), "; ",
+                        ("Зелёный — доступно", "green"), "; ✓ — записан; ",
                         ("жёлтый — прогноз (~)", "yellow"), "; ",
-                        ("красный — недоступно", "red"), "; ! — пересечение.",
+                        ("красный — недоступно; ● — мест нет", "red"), "; ! — пересечение.",
                     ),
                     id="schedule-legend", markup=False,
                 )
@@ -420,7 +441,7 @@ class KronbotApp(App):
         schedule.add_column("ID", width=6)
         self.schedule_section_column = schedule.add_column("Секция", width=6)
         schedule.add_column("МСК", width=11)
-        schedule.add_columns("Тип занятия", "Зал", "Места", "Очередь")
+        schedule.add_columns("Тип занятия", "Категория", "Зал", "Занято/всего", "Очередь")
         self.query_one("#calendar", DataTable).add_columns("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
         self.query_one("#queue", DataTable).add_columns("ID", "МСК", "Секция", "Статус")
         self.query_one("#forecasts", DataTable).add_columns("Прототип", "Начало (МСК)", "Статус / причина", "Реальный ID", "Проверено (МСК)", "Отличия")
@@ -518,12 +539,10 @@ class KronbotApp(App):
                 return Text(f"~ {name}", style="yellow")
             marker = "✓ " if lesson.signed else ""
             overlap = " !" if lesson.intersection else ""
-            available = (
-                lesson.signed or lesson.section_level == 1 and lesson.type_id != 1
-                and lesson.starts_at.timestamp() > self.now()
-                and lesson.available > 0 and lesson.can_sign_in
-            )
-            return Text(f"{marker}{name}{overlap}", style="green" if available else "red")
+            label = Text(f"{marker}{name}{overlap}", style="green" if is_bookable(lesson, self.now()) else "red")
+            if type(lesson.available) is int and lesson.available == 0:
+                label.append(" ●", style="red")
+            return label
 
         visible = [(lesson, False, section(lesson, False)) for lesson in self.agent.snapshot if self._matches_filters(lesson)]
         visible += [(lesson, True, section(lesson, True)) for lesson in forecasts if self._matches_filters(lesson, forecast=True)]
@@ -550,13 +569,15 @@ class KronbotApp(App):
                         x.get("forecast") and not x["forecast"]["bound"]))
             ]
             starts_at = lesson.starts_at + timedelta(days=14) if forecast else lesson.starts_at
+            occupied = lesson.occupied
             table.add_row(
                 Text(str(lesson.id)),
                 label,
                 Text(starts_at.astimezone(MSK).strftime("%d.%m %H:%M")),
                 Text(BOOKING_TYPES.get(lesson.type_id, "Неизвестный тип")),
+                Text(_lesson_category(lesson)),
                 Text(clean_text(lesson.room_name)),
-                Text("Неизвестно" if forecast else str(lesson.available)),
+                Text("—/—" if forecast else f"{occupied if occupied is not None else '—'}/{lesson.capacity if lesson.capacity is not None else '—'}"),
                 Text("; ".join(self._queue_status(x) + (" (прогноз)" if x.get("forecast") is not None else "") for x in queued)),
                 key=f"forecast:{lesson.id}" if forecast else str(lesson.id),
             )
@@ -564,6 +585,7 @@ class KronbotApp(App):
             table.add_row(
                 Text(""),
                 Text(empty_message),
+                Text(""),
                 Text(""),
                 Text(""),
                 Text(""),
@@ -699,8 +721,8 @@ class KronbotApp(App):
         search = self.query_one("#filter-search", Input).value.strip().casefold()
         sport_type = self.query_one("#filter-type", Select).value
         lesson_type = self.query_one("#lesson-type", Select).value
-        sign = self.query_one("#filter-sign", Select).value
-        places = self.query_one("#filter-places", Select).value
+        category = self.query_one("#filter-category", Select).value
+        status = self.query_one("#filter-status", Select).value
         period = self.query_one("#filter-time", Select).value
         starts_at = lesson.starts_at + timedelta(days=14) if forecast else lesson.starts_at
         if self.selected_date is not None and starts_at.astimezone(MSK).date() != self.selected_date:
@@ -713,8 +735,11 @@ class KronbotApp(App):
             and (lesson_type == "all"
                  or lesson_type == "unknown" and lesson.type_id not in BOOKING_TYPES
                  or lesson_type == str(lesson.type_id))
-            and (sign == "all" or not forecast and (sign == "yes") == lesson.can_sign_in)
-            and (places == "all" or not forecast and (places == "yes") == (lesson.available > 0))
+            and (category == "all" or category == _lesson_category(lesson))
+            and (status == "all" or status == "forecast" and forecast
+                 or not forecast and status == "bookable" and is_bookable(lesson, self.now())
+                 or not forecast and status == "unavailable" and not is_bookable(lesson, self.now())
+                 or not forecast and status == "places" and type(lesson.available) is int and lesson.available > 0)
             and (period == "all" or period == "morning" and hour < 12
                  or period == "day" and 12 <= hour < 18
                  or period == "evening" and hour >= 18)
@@ -737,7 +762,7 @@ class KronbotApp(App):
                 self._render()
                 if selected != "all":
                     self._start_filter()
-        elif event.select.id in ("filter-sign", "filter-places", "filter-time", "lesson-type"):
+        elif event.select.id in ("filter-status", "filter-time", "lesson-type", "filter-category"):
             self._render()
 
     def _render_calendar(self, queue):
@@ -748,7 +773,7 @@ class KronbotApp(App):
 
         for lesson in self.agent.snapshot:
             day = lesson.starts_at.astimezone(MSK).date()
-            if lesson.available > 0 and lesson.can_sign_in and not lesson.signed:
+            if is_bookable(lesson, self.now()):
                 mark(day, "М")
             if lesson.signed:
                 mark(day, "А")
@@ -805,7 +830,7 @@ class KronbotApp(App):
         if event.button.id == "filter-clear":
             self.selected_date = None
             self.query_one("#filter-search", Input).value = ""
-            for selector in ("#filter-type", "#lesson-type", "#filter-sign", "#filter-places", "#filter-time"):
+            for selector in ("#filter-type", "#lesson-type", "#filter-category", "#filter-status", "#filter-time"):
                 self.query_one(selector, Select).value = "all"
             self._render()
         elif event.button.id == "calendar-prev":
@@ -1342,11 +1367,12 @@ class KronbotApp(App):
 
     async def _cancel_booking(self, booking):
         self.bookings_stale = True
+        self.error = "Проверяем отписку…"
+        self._render()
         try:
-            await self.agent.cancel_booking(booking)
+            bookings = await self.agent.cancel_booking(booking)
             self._show_cancellation(booking)
-            self._render()
-            self.bookings_snapshot = await self.agent.bookings()
+            self.bookings_snapshot = bookings
             self.booking_sources = {}
             self.bookings_stale = False
             self.error = ""

@@ -39,7 +39,7 @@ async def test_queue_and_single_booking(tmp_path, capsys):
             posts.append(request.content)
             return httpx.Response(200, json={"error_code": 0, "result": json.loads(request.content)})
         if request.url.path.endswith("/sign/schedule"):
-            lessons = [{"id": ident, "date": stamp, "section_name": "Секция", "room_name": "Зал", "section_level": 1, "type_id": 2, "available": 1, "signed": False, "can_sign_in": {"can_sign_in": True}} for ident in (500001, 500002, 500003)]
+            lessons = [{"id": ident, "date": stamp, "section_name": "Секция", "room_name": "Зал", "section_level": 1, "type_id": 2, "limit": 1, "available": 1, "signed": False, "can_sign_in": {"can_sign_in": True}} for ident in (500001, 500002, 500003)]
             return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": lessons}]})
         if request.url.path.endswith("/personal/calendar"):
             return httpx.Response(200, json={"error_code": 0, "result": []})
@@ -69,6 +69,42 @@ async def test_queue_and_single_booking(tmp_path, capsys):
         await client.close()
 
 
+async def test_schedule_seats_and_bookability(tmp_path, capsys):
+    now = 1900000000
+    stamp = datetime.fromtimestamp(now + 86400, timezone.utc).isoformat()
+    base = {
+        "date": stamp, "section_name": "Секция", "room_name": "Зал",
+        "section_level": 1, "type_id": 2, "signed": False,
+        "can_sign_in": {"can_sign_in": True},
+    }
+    lessons = [
+        {**base, "id": 1, "limit": 15, "available": 0},
+        {**base, "id": 2, "limit": 15, "available": 15},
+        {**base, "id": 3, "available": 0},
+        {**base, "id": 4, "limit": 12},
+        {**base, "id": 5, "limit": 12, "available": 13},
+        {**base, "id": 6, "limit": 12, "available": 12, "signed": True},
+        {**base, "id": 7, "limit": 12, "available": 12, "type_id": 1},
+        {**base, "id": 8, "limit": 12, "available": 12, "can_sign_in": {"can_sign_in": False}},
+        {**base, "id": 9, "limit": 15, "available": 6},
+    ]
+    def handler(request):
+        assert request.method == "GET" and request.url.path.endswith("/sign/schedule")
+        return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": lessons}]})
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        client = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: now)
+        assert await execute(parser().parse_args(["schedule"]), store, client, now=lambda: now) == 0
+        await client.close()
+    lines = {int(line.split()[0]): line for line in capsys.readouterr().out.splitlines()}
+    for ident, seats, allowed in (
+        (1, "15/15", "нет"), (2, "0/15", "да"), (3, "—/—", "нет"),
+        (4, "—/12", "нет"), (5, "—/12", "нет"), (6, "0/12", "нет"),
+        (7, "0/12", "нет"), (8, "0/12", "нет"), (9, "9/15", "да"),
+    ):
+        assert f"  Занято: {seats}  Запись: {allowed}" in lines[ident]
+
+
 async def test_only_schedule_reserves_manual_refresh(tmp_path, monkeypatch):
     from kronbot.sport import LocalLimit
     from kronbot.state import StateError
@@ -79,7 +115,7 @@ async def test_only_schedule_reserves_manual_refresh(tmp_path, monkeypatch):
         calls.append(request.method)
         return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{
             "id": 1, "date": stamp, "section_name": "Секция", "section_level": 1,
-            "type_id": 2, "available": 0, "signed": False,
+            "type_id": 2, "limit": 1, "available": 0, "signed": False,
             "can_sign_in": {"can_sign_in": True},
         }]}]})
     with StateStore(tmp_path / "state") as store:
@@ -124,7 +160,7 @@ async def test_watch_stop_never_cancels_started_post(tmp_path, stop_at_post):
             await release.wait()
             return httpx.Response(200, json={"error_code": 0, "result": [1]})
         if request.url.path.endswith("/sign/schedule"):
-            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 1, "date": stamp, "section_level": 1, "type_id": 2, "available": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 1, "date": stamp, "section_level": 1, "type_id": 2, "limit": 1, "available": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
         if request.url.path.endswith("/personal/calendar"):
             return httpx.Response(200, json={"error_code": 0, "result": []})
         if not stop_at_post:
@@ -155,7 +191,7 @@ async def test_book_reports_uncertain_post(tmp_path, capsys):
         if request.method == "POST":
             raise httpx.ReadError("private response")
         if request.url.path.endswith("/sign/schedule"):
-            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 1, "date": stamp, "section_level": 1, "type_id": 2, "available": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 1, "date": stamp, "section_level": 1, "type_id": 2, "limit": 1, "available": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
         if request.url.path.endswith("/personal/calendar"):
             return httpx.Response(200, json={"error_code": 0, "result": []})
         return httpx.Response(200, json={"error_code": 0, "result": {"free_attempts": 1, "can_sign_in": True}})
@@ -406,7 +442,7 @@ async def test_queue_forecast_and_disambiguated_removal(tmp_path, capsys):
         "id": 10, "date": start.isoformat(),
         "date_end": (start + timedelta(hours=1)).isoformat(),
         "section_name": "Бег", "room_name": "Зал", "section_level": 1,
-        "type_id": 2, "available": 1, "signed": False,
+        "type_id": 2, "limit": 10, "available": 1, "signed": False,
         "can_sign_in": {"can_sign_in": True}, "section_id": 1,
         "lesson_level": 1, "building_id": 2, "room_id": 3,
         "time_slot_id": 4, "teacher_isu": 5,
@@ -429,7 +465,8 @@ async def test_queue_forecast_and_disambiguated_removal(tmp_path, capsys):
         assert (start + timedelta(days=14)).astimezone(
             timezone(timedelta(hours=3))
         ).strftime("%d.%m.%Y %H:%M") in output[1]
-        assert "прогноз" in output[1] and "ID прототипа" in output[1]
+        assert "Занято: 9/10  Запись: да" in output[0]
+        assert "—/—  прогноз" in output[1] and "ID прототипа" in output[1]
         assert not store.data["queues"].get("owner")
         target = {
             **lesson,
@@ -534,7 +571,7 @@ async def test_queue_diagnose_survives_booking_and_restart(tmp_path, capsys):
         "id": 10, "date": start.isoformat(),
         "date_end": (start + timedelta(hours=1)).isoformat(),
         "section_name": "Бег", "room_name": "Зал", "section_level": 1,
-        "type_id": 2, "available": 1, "signed": False,
+        "type_id": 2, "limit": 1, "available": 1, "signed": False,
         "can_sign_in": {"can_sign_in": True}, "section_id": 1,
         "lesson_level": 1, "building_id": 2, "room_id": 3,
         "time_slot_id": 4, "teacher_isu": 5,
@@ -935,7 +972,7 @@ async def test_watch_continues_reading_with_write_limit(monkeypatch, tmp_path):
                 cancel.set()
             return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{
                 "id": 1, "date": stamp, "section_name": "Секция", "room_name": "Зал",
-                "section_level": 1, "type_id": 2, "available": 1, "signed": False,
+                "section_level": 1, "type_id": 2, "limit": 1, "available": 1, "signed": False,
                 "can_sign_in": {"can_sign_in": True},
             }]}]})
         if request.url.path.endswith("/personal/calendar"):

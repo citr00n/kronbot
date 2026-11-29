@@ -31,4 +31,10 @@ Right
 Sleep 900ms
 Right
 Right
-Sleep 900ms
+Sleep 700ms
+Tab
+Enter
+Sleep 400ms
+Tab
+Enter
+Sleep 1400ms

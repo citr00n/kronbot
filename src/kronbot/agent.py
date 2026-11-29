@@ -5,8 +5,8 @@ import time
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
-from .auth import AuthError, LoginRequired
-from .sport import Booking, HttpUnauthorized, LocalLimit, SportError, clean_text, forecast_identity
+from .auth import AuthError, LoginRequired, Restricted
+from .sport import Booking, HttpUnauthorized, LocalLimit, SportError, clean_text, forecast_identity, is_bookable
 from .state import StateError
 from . import notifications
 
@@ -409,7 +409,10 @@ class Agent:
         today = datetime.fromtimestamp(self.now(), MSK).date()
         return await self.sport.bookings(today, today + timedelta(days=364))
 
-    async def cancel_booking(self, booking: Booking) -> None:
+    async def _cancel_wait(self):
+        await asyncio.sleep(1)
+
+    async def cancel_booking(self, booking: Booking) -> list[Booking]:
         if (
             not isinstance(booking, Booking)
             or type(booking.id) is not int
@@ -485,11 +488,13 @@ class Agent:
                     queue[:] = original
                     raise
                 protected = list(queue)
+                interrupted = False
 
                 def permitted():
                     active = self.store.data["session"]
                     return (
-                        self.cancel_enabled
+                        not interrupted
+                        and self.cancel_enabled
                         and active is not None
                         and active["sub"] == sub
                         and selected.starts_at.timestamp() > self.now()
@@ -504,25 +509,98 @@ class Agent:
                     )
 
                 write_times = self.store.data["sport_write_times"]
+                delete = asyncio.create_task(
+                    self.sport.cancel_booking(selected, before_delete=permitted)
+                )
                 try:
-                    await self.sport.cancel_booking(selected, before_delete=permitted)
-                except LocalLimit as exc:
-                    if self.store.data["sport_write_times"] is not write_times:
-                        exc.args = ("Исход отмены неизвестен. Проверьте запись в My ITMO.",)
-                        raise
-                    queue[:] = original
                     try:
-                        self.store.save()
-                    except StateError:
-                        queue[:] = protected
+                        await asyncio.shield(delete)
+                    except asyncio.CancelledError:
+                        interrupted = True
+                        # Не прерывать уже отправленный DELETE; защита остаётся.
+                        try:
+                            await delete
+                        except (AuthError, SportError, StateError):
+                            pass
                         raise
-                    raise
-                except (AuthError, SportError, StateError) as exc:
+                except LocalLimit as exc:
+                    if self.store.data["sport_write_times"] is write_times:
+                        queue[:] = original
+                        try:
+                            self.store.save()
+                        except StateError:
+                            queue[:] = protected
+                            raise
+                        raise
+                    # После отправки лимит или блокировка не разрешают повтор.
                     exc.args = ("Исход отмены неизвестен. Проверьте запись в My ITMO.",)
                     raise
+                except (Restricted, StateError) as exc:
+                    exc.args = ("Исход отмены неизвестен. Проверьте запись в My ITMO.",)
+                    raise
+                except (AuthError, SportError) as exc:
+                    if self.store.data["sport_write_times"] is write_times:
+                        exc.args = ("Исход отмены неизвестен. Проверьте запись в My ITMO.",)
+                        raise
+
+                verified = None
+                for attempt in range(2):
+                    active = self.store.data["session"]
+                    if (not self.cancel_enabled or getattr(self.sport, "stopped", False)
+                            or active is None or active["sub"] != sub):
+                        break
+                    await self._cancel_wait()
+                    active = self.store.data["session"]
+                    if (not self.cancel_enabled or getattr(self.sport, "stopped", False)
+                            or active is None or active["sub"] != sub):
+                        break
+                    try:
+                        candidate = await self._bookings()
+                    except (LocalLimit, Restricted) as exc:
+                        exc.args = ("Исход отмены неизвестен. Проверьте запись в My ITMO.",)
+                        raise
+                    except (AuthError, StateError):
+                        break
+                    except SportError:
+                        continue
+                    active = self.store.data["session"]
+                    if (not self.cancel_enabled or getattr(self.sport, "stopped", False)
+                            or active is None or active["sub"] != sub):
+                        break
+                    if any(
+                        item.id in ids
+                        or (selected.section_level != 1 and (
+                            item.lesson_group_id == selected.lesson_group_id
+                            or (item.section_level != 1 and item.lesson_group_id is None)
+                        ))
+                        for item in candidate
+                    ):
+                        continue
+                    verified = candidate
+                    break
+                if verified is None:
+                    raise SportError("Исход отмены неизвестен. Проверьте запись в My ITMO.")
                 queue[:] = [entry for entry in queue
                             if entry["lesson_id"] not in ids or _unbound_forecast(entry)]
-                old_reports = self._trim_reports(queue)
+                histories = self.store.data["forecast_reports"]
+                old_reports = histories.get(sub)
+                if old_reports is not None:
+                    active_forecasts = {
+                        (entry["forecast"]["prototype_lesson_id"], entry["starts_at"])
+                        for entry in queue if entry.get("forecast")
+                    }
+                    removed_forecasts = {
+                        (entry["forecast"]["prototype_lesson_id"], entry["starts_at"])
+                        for entry in protected
+                        if entry["lesson_id"] in ids and not _unbound_forecast(entry)
+                        and entry.get("forecast")
+                    }
+                    histories[sub] = [
+                        report for report in old_reports
+                        if (report["prototype_id"], report["starts_at"]) in active_forecasts
+                        or ((report["prototype_id"], report["starts_at"]) not in removed_forecasts
+                            and report["real_id"] not in ids)
+                    ]
                 try:
                     self.store.save()
                 except Exception:
@@ -532,6 +610,10 @@ class Agent:
                     raise QueueError(
                         "Отмена подтверждена, но не удалось сохранить очередь. Проверьте запись в My ITMO."
                     ) from None
+                return [
+                    item for item in verified
+                    if (item.ends_at or item.starts_at).timestamp() > self.now()
+                ]
             finally:
                 self.cancelling_ids = set()
 
@@ -636,9 +718,8 @@ class Agent:
                     or not self._matches_forecast(item, lesson)
                 ):
                     continue
-                if (item["status"] == "waiting" and lesson is not None and lesson.starts_at.timestamp() > now
-                        and lesson.section_level == 1 and lesson.type_id != 1 and lesson.available > 0
-                        and not lesson.signed and lesson.can_sign_in
+                if (item["status"] == "waiting" and lesson is not None
+                        and is_bookable(lesson, now)
                         and (only_lesson_id is None or lesson.id == only_lesson_id)):
                     candidates.append((item, lesson))
             uncertain = [item for item in queue if item["status"] == "uncertain"
@@ -672,7 +753,7 @@ class Agent:
                     current = self.store.data["session"]
                     return (self.booking_enabled and current is not None and current["sub"] == sub
                             and item in queue and item["status"] == "waiting"
-                            and lesson.starts_at.timestamp() > self.now())
+                            and is_bookable(lesson, self.now()))
                 if not permitted():
                     return
                 self.processing_id = lesson.id
