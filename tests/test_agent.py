@@ -8,6 +8,96 @@ from kronbot.agent import Agent
 from kronbot.sport import SportClient, SportError
 from kronbot.state import StateStore
 
+@pytest.mark.parametrize("seat_fields,free,capacity", [
+    ({"available": 0, "limit": 15}, 0, 15),
+    ({"available": 15, "limit": 15}, 15, 15),
+    ({"available": 2, "limit": 5}, 2, 5),
+    ({"available": 0}, None, None),
+    ({"available": 0, "limit": -1}, None, None),
+    ({"available": 0, "limit": True}, None, None),
+    ({"available": 0, "limit": "5"}, None, None),
+    ({"limit": 5}, None, 5),
+    ({"available": -1, "limit": 5}, None, 5),
+    ({"available": 6, "limit": 5}, None, 5),
+    ({"available": True, "limit": 5}, None, 5),
+    ({"available": "0", "limit": 5}, None, 5),
+])
+async def test_occupied_seats_gate_booking(tmp_path, seat_fields, free, capacity):
+    now = 1900000000
+    start = datetime.fromtimestamp(now + 86400, timezone.utc)
+    row = {"id": 1, "date": start.isoformat(), "section_level": 1, "type_id": 2,
+           "signed": False, "can_sign_in": {"can_sign_in": True}, **seat_fields}
+    posts = []
+
+    def handler(request):
+        if request.method == "POST":
+            posts.append(request.content)
+            return httpx.Response(200, json={"error_code": 0, "result": [1]})
+        if request.url.path.endswith("/sign/schedule"):
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [row]}]})
+        if request.url.path.endswith("/personal/calendar"):
+            return httpx.Response(200, json={"error_code": 0, "result": []})
+        return httpx.Response(200, json={"error_code": 0, "result": {
+            "free_attempts": 1, "can_sign_in": True}})
+
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access",
+                                 "access_expires_at": now + 10000,
+                                 "refresh_token": None, "refresh_expires_at": None}
+        store.save()
+        client = SportClient(store, transport=httpx.MockTransport(handler), now=lambda: now)
+        agent = Agent(store, client, now=lambda: now)
+        try:
+            await agent.check(allow_booking=True, only_lesson_id=1)
+            assert len(agent.snapshot) == 1
+            assert agent.snapshot[0].available == free
+            assert agent.snapshot[0].capacity == capacity
+            assert agent.snapshot[0].occupied == (
+                capacity - free if free is not None and capacity is not None else None
+            )
+            if free is not None and free > 0:
+                assert posts == [b"[1]"]
+                assert agent.confirmed_ids == {1}
+                assert agent.queue() == []
+            else:
+                assert posts == []
+                assert agent.queue()[0]["status"] == "waiting"
+        finally:
+            await client.close()
+
+
+def test_is_bookable_requires_real_future_permitted_lesson():
+    from dataclasses import replace
+    from kronbot.sport import Lesson, is_bookable
+
+    now = 1900000000
+    start = datetime.fromtimestamp(now + 86400, timezone.utc)
+    lesson = Lesson(1, "Секция", "Зал", start, 1, 2, 1, False, False, True)
+    assert is_bookable(lesson, now)
+    for changes in ({"starts_at": datetime.fromtimestamp(now, timezone.utc)},
+                    {"section_level": 2}, {"type_id": 1}, {"available": None},
+                    {"available": 0}, {"available": True}, {"signed": True},
+                    {"can_sign_in": False}):
+        assert not is_bookable(replace(lesson, **changes), now)
+
+@pytest.mark.parametrize("seat_fields,capacity", [
+    ({"available": 0, "limit": float("nan")}, None),
+    ({"available": float("nan"), "limit": 5}, 5),
+])
+def test_nonfinite_seat_values_are_unknown(seat_fields, capacity):
+    from kronbot.sport import _lesson, is_bookable
+
+    now = 1900000000
+    row = {"id": 1, "date": datetime.fromtimestamp(now + 86400, timezone.utc).isoformat(),
+           "section_level": 1, "type_id": 2, "signed": False,
+           "can_sign_in": {"can_sign_in": True}, **seat_fields}
+    lesson = _lesson(row)
+    assert lesson is not None
+    assert lesson.available is None
+    assert lesson.capacity == capacity
+    assert not is_bookable(lesson, now)
+
+
 
 async def test_booking_and_uncertain_reconciliation(tmp_path):
     now = 1900000000
@@ -17,7 +107,7 @@ async def test_booking_and_uncertain_reconciliation(tmp_path):
     def handler(request):
         path = request.url.path
         if path.endswith("/sign/schedule"):
-            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 500001, "section_name": "Секция", "room_name": "Зал", "date": start, "section_level": 1, "type_id": 2, "available": 1, "signed": False, "intersection": False, "can_sign_in": {"can_sign_in": True}}]}]})
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 500001, "section_name": "Секция", "room_name": "Зал", "date": start, "section_level": 1, "type_id": 2, "available": 1, "limit": 1, "signed": False, "intersection": False, "can_sign_in": {"can_sign_in": True}}]}]})
         if path.endswith("/personal/calendar"):
             return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": mode["calendar"]}]})
         if path.endswith("/personal/have_attempts"):
@@ -157,7 +247,7 @@ async def test_enrollment_results_are_safe(tmp_path, body, expected, code):
         if request.method == "POST":
             return httpx.Response(200, json=body)
         if request.url.path.endswith("/sign/schedule"):
-            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 1, "date": start.isoformat(), "section_level": 1, "type_id": 2, "available": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 1, "date": start.isoformat(), "section_level": 1, "type_id": 2, "available": 1, "limit": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
         if request.url.path.endswith("/personal/calendar"):
             return httpx.Response(200, json={"error_code": 0, "result": []})
         return httpx.Response(200, json={"error_code": 0, "result": {"free_attempts": 1, "can_sign_in": True}})
@@ -183,7 +273,7 @@ async def test_pause_during_attempt_check_prevents_post(tmp_path):
             posts.append(request)
             return httpx.Response(200, json={"error_code": 0, "result": [1]})
         if request.url.path.endswith("/sign/schedule"):
-            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 1, "date": start, "section_level": 1, "type_id": 2, "available": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 1, "date": start, "section_level": 1, "type_id": 2, "available": 1, "limit": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
         if request.url.path.endswith("/personal/calendar"):
             return httpx.Response(200, json={"error_code": 0, "result": []})
         entered.set()
@@ -242,7 +332,7 @@ async def test_confirmed_entries_removed_and_range_includes_opening_day(tmp_path
             return httpx.Response(200, json={"error_code": 0, "result": [1]})
         if request.url.path.endswith("/sign/schedule"):
             row = {"id": 1, "date": start, "section_level": 1, "type_id": 2,
-                   "available": 1, "signed": confirmation == "schedule",
+                   "available": 1, "limit": 1, "signed": confirmation == "schedule",
                    "can_sign_in": {"can_sign_in": True}}
             return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [row]}]})
         if request.url.path.endswith("/personal/calendar"):
@@ -283,7 +373,7 @@ async def test_confirmation_save_failure_restores_uncertain_entry(tmp_path, monk
     def handler(request):
         if request.url.path.endswith("/sign/schedule"):
             row = {"id": 1, "date": start, "section_level": 1, "type_id": 2,
-                   "available": 1, "signed": True, "can_sign_in": {"can_sign_in": True}}
+                   "available": 1, "limit": 1, "signed": True, "can_sign_in": {"can_sign_in": True}}
             return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [row]}]})
         raise AssertionError("unexpected request")
 
@@ -319,7 +409,7 @@ def _forecast_row(ident, starts):
         "section_id": 31, "section_name": "Тестовая секция", "section_level": 1,
         "lesson_level": 1, "type_id": 2, "building_id": 13, "room_id": 1001,
         "room_name": "Спортзал 1", "time_slot_id": 2, "teacher_isu": 200002,
-        "teacher_fio": "Тренер Тестовый", "available": 1, "signed": False,
+        "teacher_fio": "Тренер Тестовый", "available": 20, "limit": 20, "signed": False,
         "can_sign_in": {"can_sign_in": True},
     }
 
@@ -680,14 +770,20 @@ async def test_failed_result_save_keeps_uncertain_in_memory_and_on_disk(tmp_path
         assert store.data["queues"]["owner"][0]["status"] == "uncertain"
 
 
-async def test_cancel_booking_preserves_same_id_forecast(tmp_path):
+async def test_cancel_booking_preserves_same_id_forecast(tmp_path, monkeypatch):
     from kronbot.sport import _lesson
     now = 1900000000
     row = _forecast_row(10, datetime.fromtimestamp(now + 86400, timezone.utc))
+    async def no_wait(self):
+        pass
+    monkeypatch.setattr(Agent, "_cancel_wait", no_wait)
+    deleted = False
     def handler(request):
+        nonlocal deleted
         if request.method == "DELETE":
+            deleted = True
             return httpx.Response(200, json={"error_code": 0, "result": [10]})
-        return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [row]}]})
+        return httpx.Response(200, json={"error_code": 0, "result": [] if deleted else [{"lessons": [row]}]})
     directory = tmp_path / "state"
     with StateStore(directory) as store:
         store.data["session"] = _session(now)
@@ -808,7 +904,7 @@ async def test_forecast_standards_waits_when_server_denies_signin(tmp_path):
     now = 1900000000
     start = datetime.fromtimestamp(now - 86400, timezone.utc)
     real = _forecast_row(125109, start + timedelta(days=14))
-    real.update(type_id=6, available=13, can_sign_in={"can_sign_in": False})
+    real.update(type_id=6, available=7, can_sign_in={"can_sign_in": False})
     posts = []
 
     def handler(request):

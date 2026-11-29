@@ -35,7 +35,7 @@ def row(ident, start, *, signed=False):
             "section_id": 31, "section_name": "Personal section", "section_level": 1,
             "lesson_level": 1, "type_id": 2, "building_id": 13, "room_id": 1001,
             "room_name": "Room", "time_slot_id": 2, "teacher_isu": 200002,
-            "teacher_fio": "Personal name", "available": 1, "signed": signed,
+            "teacher_fio": "Personal name", "available": 1, "limit": 1, "signed": signed,
             "can_sign_in": {"can_sign_in": True}}
 
 

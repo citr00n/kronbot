@@ -27,7 +27,7 @@ def main():
             500000 + index, name, room, start, 1, 2, places, False, False, True,
             section_id=index, lesson_level=1, building_id=1, room_id=index,
             time_slot_id=index, teacher_isu=1000 + index,
-            ends_at=start + timedelta(hours=1),
+            ends_at=start + timedelta(hours=1), capacity=20,
         ))
 
     with tempfile.TemporaryDirectory(prefix="kronbot-demo-") as directory:

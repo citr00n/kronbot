@@ -13,7 +13,7 @@ async def test_sport_types_and_filtered_schedule_use_api(tmp_path):
         calls.append(request)
         if request.url.path.endswith('/filters'):
             return httpx.Response(200, json={'error_code': 0, 'result': {'sport_type_id': [{'id': 2, 'value': 'Плавание'}]}})
-        return httpx.Response(200, json={'error_code': 0, 'result': [{'lessons': [{'id': 123, 'date': '2030-03-18T12:00:00+03:00', 'section_name': 'Тренировка', 'section_level': 1, 'type_id': 2, 'available': 1, 'signed': False, 'can_sign_in': {'can_sign_in': True}}]}]})
+        return httpx.Response(200, json={'error_code': 0, 'result': [{'lessons': [{'id': 123, 'date': '2030-03-18T12:00:00+03:00', 'section_name': 'Тренировка', 'section_level': 1, 'type_id': 2, 'available': 1, 'limit': 1, 'signed': False, 'can_sign_in': {'can_sign_in': True}}]}]})
     with StateStore(tmp_path / 'state') as store:
         store.data['session'] = {'sub': 'owner', 'access_token': 'token', 'access_expires_at': 1900001000, 'refresh_token': None, 'refresh_expires_at': None}
         store.save()

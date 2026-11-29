@@ -27,7 +27,7 @@ async def test_startup_read_only_refresh(tmp_path):
             calls.append(request)
             return httpx.Response(200, json={"error_code": 0, "result": []})
         calls.append(request)
-        return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 500001, "date": start, "section_name": "Секция", "room_name": "Зал", "section_level": 1, "type_id": 2, "available": 0, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
+        return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 500001, "date": start, "section_name": "Секция", "room_name": "Зал", "section_level": 1, "type_id": 2, "available": 0, "limit": 1, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
     with StateStore(tmp_path / "state") as store:
         store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
         store.save()
@@ -114,6 +114,8 @@ async def test_manual_refresh_while_busy_does_not_reserve(tmp_path):
 
 
 async def test_queue_and_auto_booking(tmp_path):
+    from textual.widgets import Select
+
     clock = {"wall": 1900000000, "mono": 0, "available": 0}
     start = datetime.fromtimestamp(clock["wall"] + 86400, timezone.utc).isoformat()
     posts = []
@@ -122,7 +124,7 @@ async def test_queue_and_auto_booking(tmp_path):
             posts.append(request.content)
             return httpx.Response(200, json={"error_code": 0, "result": [500001]})
         if request.url.path.endswith("/sign/schedule"):
-            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 500001, "date": start, "section_name": "Секция", "room_name": "Зал", "section_level": 1, "type_id": 2, "available": clock["available"], "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
+            return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [{"id": 500001, "date": start, "section_name": "Секция", "room_name": "Зал", "section_level": 1, "type_id": 2, "available": clock["available"], "limit": 15, "signed": False, "can_sign_in": {"can_sign_in": True}}]}]})
         if request.url.path.endswith("/personal/calendar"):
             lessons = [{"id": 500001, "date": start, "section_name": "Секция", "room_name": "Зал", "section_level": 1}] if posts else []
             return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": lessons}]})
@@ -134,13 +136,41 @@ async def test_queue_and_auto_booking(tmp_path):
         app = KronbotApp(store, sport=client, now=lambda: clock["wall"], monotonic=lambda: clock["mono"])
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            app.query_one("#schedule", DataTable).focus()
+            table = app.query_one("#schedule", DataTable)
+            status = app.query_one("#filter-status", Select)
+            assert str(table.get_row("500001")[6]) == "15/15"
+            assert table.get_row("500001")[1].style == "red"
+            assert "●" in str(table.get_row("500001")[1])
+            status.value = "unavailable"
+            await pilot.pause()
+            assert str(table.get_row("500001")[6]) == "15/15"
+            status.value = "bookable"
+            await pilot.pause()
+            assert str(table.get_row_at(0)[1]) == "Нет занятий по фильтрам"
+            status.value = "all"
+            await pilot.pause()
+            table.focus()
             await pilot.press("enter")
             assert app.agent.queue()[0]["status"] == "waiting"
             await pilot.press("r", "p")
             await pilot.pause()
             assert not posts and app.agent.queue()[0]["status"] == "waiting"
-            clock["available"] = 1
+            clock["available"] = 15
+            clock["wall"] += 2
+            await pilot.press("r")
+            await pilot.pause()
+            assert not posts
+            assert str(table.get_row("500001")[6]) == "0/15"
+            assert table.get_row("500001")[1].style == "green"
+            assert "●" not in str(table.get_row("500001")[1])
+            status.value = "bookable"
+            await pilot.pause()
+            assert str(table.get_row("500001")[6]) == "0/15"
+            status.value = "unavailable"
+            await pilot.pause()
+            assert str(table.get_row_at(0)[1]) == "Нет занятий по фильтрам"
+            status.value = "all"
+            await pilot.pause()
             clock["wall"] += 121
             clock["mono"] += 121
             app._tick()
@@ -268,7 +298,7 @@ async def test_bookings_confirmation_and_account_isolation(tmp_path):
         app = KronbotApp(store, now=lambda: now)
         app.agent.check = AsyncMock()
         app.agent.bookings = AsyncMock(return_value=[booking, group])
-        app.agent.cancel_booking = AsyncMock()
+        app.agent.cancel_booking = AsyncMock(return_value=[booking])
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             status = str(app.query_one("#status", Static).render())
@@ -290,7 +320,6 @@ async def test_bookings_confirmation_and_account_isolation(tmp_path):
             await pilot.press("x")
             assert isinstance(app.screen, ConfirmScreen)
             assert "всю группу" in app.screen.message
-            app.agent.bookings.return_value = [booking]
             await pilot.click("#yes")
             await pilot.pause()
             app.agent.cancel_booking.assert_awaited_once_with(group)
@@ -317,7 +346,7 @@ async def test_bookings_stale_and_missing_group_block_cancellation(tmp_path):
         app = KronbotApp(store, now=lambda: now)
         app.agent.check = AsyncMock()
         app.agent.bookings = AsyncMock(return_value=[booking])
-        app.agent.cancel_booking = AsyncMock()
+        app.agent.cancel_booking = AsyncMock(return_value=[])
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             app.query_one(TabbedContent).active = "bookings-tab"
@@ -431,8 +460,7 @@ async def test_schedule_filters_selection_and_account(tmp_path):
             from kronbot.agent import MSK
             assert start == datetime.fromtimestamp(now, MSK).date()
             assert (end - start).days == 14
-            app.query_one("#filter-sign", Select).value = "yes"
-            app.query_one("#filter-places", Select).value = "yes"
+            app.query_one("#filter-status", Select).value = "bookable"
             app.query_one("#filter-time", Select).value = "evening"
             await pilot.pause()
             assert table.row_count == 1 and app._selected(table) == "2"
@@ -559,21 +587,20 @@ async def test_automatic_forecast_rows_and_selection(tmp_path):
             assert str(row[0]) == str(prototype.id) and str(row[1]) == f"~ {prototype.section_name}"
             assert str(row[2]) == (start + timedelta(days=14)).astimezone(MSK).strftime("%d.%m %H:%M")
             assert str(row[3]) == "Свободное посещение"
-            assert str(row[5]) == "Неизвестно"
+            assert str(row[6]) == "—/—"
             table.focus()
             table.move_cursor(row=2)
             await pilot.press("enter")
             assert app.agent.queue()[0]["forecast"]["prototype_lesson_id"] == 42
             assert not app.agent.queue()[0]["forecast"]["bound"]
-            assert "Ожидает" in str(table.get_row("forecast:42")[6])
-            app.query_one("#filter-sign", Select).value = "yes"
+            assert "Ожидает" in str(table.get_row("forecast:42")[7])
+            app.query_one("#filter-status", Select).value = "bookable"
             await pilot.pause()
             assert table.row_count == 2
-            app.query_one("#filter-sign", Select).value = "all"
-            app.query_one("#filter-places", Select).value = "no"
+            app.query_one("#filter-status", Select).value = "unavailable"
             await pilot.pause()
             assert table.row_count == 1  # сообщение о пустом результате
-            app.query_one("#filter-places", Select).value = "all"
+            app.query_one("#filter-status", Select).value = "all"
             await pilot.pause()
             assert app._selected(table) == "forecast:42"
             app._render()
@@ -839,7 +866,7 @@ async def test_service_pause_during_refresh_prevents_post(tmp_path):
                 reached.set()
                 await release.wait()
             lesson = {"id": 1, "date": starts, "section_name": "Бег", "room_name": "Зал",
-                      "section_level": 1, "type_id": 2, "available": 1, "signed": False,
+                      "section_level": 1, "type_id": 2, "available": 1, "limit": 1, "signed": False,
                       "can_sign_in": {"can_sign_in": True}}
             return httpx.Response(200, json={"error_code": 0, "result": [{"lessons": [lesson]}]})
         if request.url.path.endswith("/personal/calendar"):
@@ -1455,9 +1482,10 @@ async def test_confirmed_projection_appears_before_bookings_response_and_survive
         await app.sport.close()
 
 
-async def test_cancel_projection_before_booking_refresh_and_failed_cancel(tmp_path):
+async def test_cancel_waits_for_confirmation_and_uses_returned_snapshot(tmp_path):
     import asyncio
     from unittest.mock import AsyncMock
+    from textual.widgets import Static, TabbedContent
     from kronbot.sport import Booking, Lesson, SportError
 
     now = 1900000000
@@ -1474,22 +1502,39 @@ async def test_cancel_projection_before_booking_refresh_and_failed_cancel(tmp_pa
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             app.agent.snapshot = [lesson]
-            await app._cancel_booking(booking)
+            app.query_one(TabbedContent).active = "bookings-tab"
+            app.query_one("#bookings", DataTable).focus()
+            await pilot.press("x")
+            await pilot.click("#yes")
+            await app.busy
             assert app.bookings_snapshot == [booking] and app.bookings_stale
+            assert app.query_one("#bookings", DataTable).get_row("42")
+            assert "Исход неизвестен" in str(app.query_one("#error", Static).render())
             assert app.agent.snapshot[0].signed
-            app.agent.cancel_booking.side_effect = None
-            async def pending():
+
+            app.action_refresh()
+            await app.busy
+            app.agent.bookings.reset_mock()
+
+            async def pending(_booking):
                 entered.set()
                 await release.wait()
                 return []
-            app.agent.bookings.side_effect = pending
-            task = asyncio.create_task(app._cancel_booking(booking))
+
+            app.agent.cancel_booking.side_effect = pending
+            await pilot.press("x")
+            await pilot.click("#yes")
             await entered.wait()
-            assert app.bookings_snapshot == []
-            assert not app.agent.snapshot[0].signed and app.stale
+            assert app.query_one("#bookings", DataTable).get_row("42")
+            assert "Проверяем отписку…" in str(app.query_one("#error", Static).render())
+            assert app.agent.snapshot[0].signed and app.bookings_stale
             release.set()
-            await task
-            assert not app.bookings_stale
+            await app.busy
+            assert app.bookings_snapshot == [] and not app.bookings_stale
+            assert "Нет активных записей" in str(app.query_one("#bookings", DataTable).get_row_at(0))
+            assert not app.agent.snapshot[0].signed and app.stale
+            assert "Проверяем отписку" not in str(app.query_one("#error", Static).render())
+            app.agent.bookings.assert_not_awaited()
         await app.sport.close()
 
 
@@ -1525,14 +1570,67 @@ async def test_schedule_colors_and_six_character_ids(tmp_path):
             assert table.get_row("123456")[1].style == "green"
             assert table.get_row("123457")[1].style == "red"
             assert table.get_row("123458")[1].style == "red"
-            assert table.get_row("123459")[1].style == "green"
+            assert table.get_row("123459")[1].style == "red"
             assert "✓" in str(table.get_row("123459")[1])
             assert "!" in str(table.get_row("123460")[1])
             forecast = table.get_row("forecast:123456")
             assert str(forecast[0]) == "123456"
             assert str(forecast[1]) == "~ Бег" and forecast[1].style == "yellow"
             legend = str(app.query_one("#schedule-legend", Static).render())
-            assert all(word in legend for word in ("Зелёный", "жёлтый", "красный", "✓", "~", "!"))
+            assert all(word in legend for word in ("Зелёный", "жёлтый", "красный", "●", "✓", "~", "!"))
+        await app.sport.close()
+
+
+async def test_schedule_category_column_and_filter(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+    from textual.widgets import Select
+    from kronbot.sport import Lesson
+
+    now = 1900000000
+    start = datetime.fromtimestamp(now + 86400, timezone.utc)
+    base = Lesson(1, "Фитнес", "Зал", start, 1, 6, 0, False, False, True,
+                  section_id=1, capacity=20)
+    lessons = [
+        base,
+        replace(base, id=2, type_id=2, section_level=2, available=3),
+        replace(base, id=3, type_id=7, available=3),
+        replace(base, id=4, type_id=5, available=3),
+        replace(base, id=5, type_id=8, available=3),
+        replace(base, id=6, type_id=99, section_level=9, available=3),
+    ]
+    monkeypatch.setattr("kronbot.tui.forecast_prototypes", lambda snapshot, now: [base])
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: now)
+        app.agent.check = AsyncMock()
+        app.agent.bookings = AsyncMock(return_value=[])
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.agent.snapshot = lessons
+            app._render()
+            table = app.query_one("#schedule", DataTable)
+            assert [str(table.get_row(str(i))[4]) for i in range(1, 7)] == [
+                "Свободное посещение", "Секции", "Экстернат",
+                "Специальные занятия", "Специальные занятия", "Неизвестно",
+            ]
+            full_label = table.get_row("1")[1]
+            assert "●" in str(full_label) and full_label.spans[-1].style == "red"
+            assert "●" not in str(table.get_row("forecast:1")[1])
+            category = app.query_one("#filter-category", Select)
+            for value, expected in (
+                ("Свободное посещение", {"1", "forecast:1"}),
+                ("Секции", {"2"}),
+                ("Экстернат", {"3"}),
+                ("Специальные занятия", {"4", "5"}),
+                ("Неизвестно", {"6"}),
+            ):
+                category.value = value
+                await pilot.pause()
+                assert {table.coordinate_to_cell_key((i, 0)).row_key.value for i in range(table.row_count)} == expected
+            await pilot.click("#filter-clear")
+            await pilot.pause()
+            assert category.value == "all" and table.row_count == 7
         await app.sport.close()
 
 
@@ -1569,7 +1667,7 @@ async def test_schedule_type_filter_names_reset_and_scroll(tmp_path):
                 "Неизвестный тип", "Неизвестный тип",
             ]
             assert [str(column.label) for column in table.columns.values()] == [
-                "ID", "Секция", "МСК", "Тип занятия", "Зал", "Места", "Очередь"
+                "ID", "Секция", "МСК", "Тип занятия", "Категория", "Зал", "Занято/всего", "Очередь"
             ]
             assert list(table.columns.values())[0].width == 6
             assert list(table.columns.values())[2].width == 11
@@ -1694,4 +1792,84 @@ async def test_write_limit_keeps_schedule_fresh_and_allows_next_auto_read(tmp_pa
             await app.busy
             assert app.agent.check.await_count == count + 1
             assert not app.stale and app.limit_until == 0
+        await app.sport.close()
+
+
+async def test_seat_status_filters_and_calendar(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+    from textual.widgets import Input, Select
+    from kronbot.agent import MSK
+    from kronbot.sport import Lesson
+
+    now = 1900000000
+    start = datetime.fromtimestamp(now, MSK).replace(hour=19, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    base = Lesson(1, "Бег", "Арена", start, 1, 2, 3, False, False, True, capacity=20)
+    lessons = [
+        base,
+        replace(base, id=2, available=0),
+        replace(base, id=3, available=None),
+        replace(base, id=4, capacity=None),
+        replace(base, id=5, can_sign_in=False),
+        replace(base, id=6, signed=True),
+        replace(base, id=7, type_id=1),
+        replace(base, id=8, starts_at=start - timedelta(days=2)),
+    ]
+    monkeypatch.setattr("kronbot.tui.forecast_prototypes", lambda snapshot, now: [base])
+    with StateStore(tmp_path / "state") as store:
+        store.data["session"] = {"sub": "owner", "access_token": "access", "access_expires_at": now + 10000, "refresh_token": None, "refresh_expires_at": None}
+        app = KronbotApp(store, now=lambda: now)
+        app.agent.check = AsyncMock()
+        app.agent.bookings = AsyncMock(return_value=[])
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app.agent.snapshot = lessons
+            app._render()
+            table = app.query_one("#schedule", DataTable)
+            assert [str(table.get_row(str(i))[6]) for i in (1, 2, 3, 4)] == [
+                "17/20", "20/20", "—/20", "—/—"
+            ]
+            assert str(table.get_row("forecast:1")[6]) == "—/—"
+            assert table.get_row("2")[1].style == "red"
+            assert "●" in str(table.get_row("2")[1])
+            assert "●" not in str(table.get_row("3")[1])
+            assert "●" not in str(table.get_row("forecast:1")[1])
+            assert table.get_row("3")[1].style == "red"
+            assert table.get_row("5")[1].style == "red"
+            assert table.get_row("6")[1].style == "red"
+            assert "✓" in str(table.get_row("6")[1])
+            table.move_cursor(row=table.get_row_index("6"))
+            status = app.query_one("#filter-status", Select)
+            status.value = "places"
+            await pilot.pause()
+            assert {table.coordinate_to_cell_key((i, 0)).row_key.value for i in range(table.row_count)} == {"1", "4", "5", "6", "7", "8"}
+            status.value = "bookable"
+            await pilot.pause()
+            assert {table.coordinate_to_cell_key((i, 0)).row_key.value for i in range(table.row_count)} == {"1", "4"}
+            status.value = "unavailable"
+            await pilot.pause()
+            assert {table.coordinate_to_cell_key((i, 0)).row_key.value for i in range(table.row_count)} == {"2", "3", "5", "6", "7", "8"}
+            assert app._selected(table) == "6"
+            status.value = "forecast"
+            await pilot.pause()
+            assert app._selected(table) == "forecast:1"
+            app.query_one("#filter-search", Input).value = "арена"
+            app.query_one("#lesson-type", Select).value = "2"
+            app.query_one("#filter-time", Select).value = "evening"
+            await pilot.pause()
+            assert app._selected(table) == "forecast:1"
+            app.query_one("#filter-time", Select).value = "morning"
+            await pilot.pause()
+            assert str(table.get_row_at(0)[1]) == "Нет занятий по фильтрам"
+            await pilot.click("#filter-clear")
+            await pilot.pause()
+            assert app._selected(table) == "6"
+            app.agent.snapshot = [lessons[1], lessons[4]]
+            app.calendar_month = start.date().replace(day=1)
+            app._render()
+            calendar_table = app.query_one("#calendar", DataTable)
+            cells = [str(cell) for row in range(calendar_table.row_count) for cell in calendar_table.get_row_at(row)]
+            assert f"{start.day:02d} " in cells
+            assert f"{start.day:02d} М" not in cells
         await app.sport.close()

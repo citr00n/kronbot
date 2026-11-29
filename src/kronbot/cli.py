@@ -20,7 +20,7 @@ from .auth import AuthError, ItmoAuth, LoginRequired, Restricted
 from .browser import BrowserError
 from .login_guides import LOGIN_GUIDE
 from .notifications import validate_url
-from .sport import LocalLimit, NetworkBlocked, SportClient, SportError, clean_text, forecast_prototypes
+from .sport import LocalLimit, NetworkBlocked, SportClient, SportError, clean_text, forecast_prototypes, is_bookable
 from .state import StateError, StateLocked, StateStore, state_directory
 from .updates import check_update
 
@@ -364,7 +364,7 @@ async def execute(args, store, sport, *, cancel=None, now=time.time, monotonic=t
                 print("Отмена записи не выполнена.")
                 return 0
         await agent.cancel_booking(booking)
-        print("Запись отменена в My ITMO.")
+        print("Отмена записи подтверждена проверкой календаря My ITMO.")
         return 0
     if command == "queue" and args.queue_command == "list":
         queue = agent.queue()
@@ -414,17 +414,21 @@ async def execute(args, store, sport, *, cancel=None, now=time.time, monotonic=t
         if command == "schedule":
             if not agent.snapshot:
                 print("Нет занятий сегодня и на 14 дней вперёд")
+            checked_at = now()
             for lesson in agent.snapshot:
                 date_text = lesson.starts_at.astimezone(MSK).strftime("%d.%m.%Y %H:%M")
                 warning = "  Пересечение с расписанием" if lesson.intersection else ""
-                allowed = "да" if lesson.can_sign_in else "нет"
-                print(f"{lesson.id}  {date_text}  {lesson.section_name}  {lesson.room_name}  {lesson.available}  Запись: {allowed}{warning}")
-            for lesson in forecast_prototypes(agent.snapshot, now()):
+                occupied = lesson.occupied
+                occupied = occupied if occupied is not None else "—"
+                capacity = lesson.capacity if lesson.capacity is not None else "—"
+                allowed = "да" if is_bookable(lesson, checked_at) else "нет"
+                print(f"{lesson.id}  {date_text}  {lesson.section_name}  {lesson.room_name}  Занято: {occupied}/{capacity}  Запись: {allowed}{warning}")
+            for lesson in forecast_prototypes(agent.snapshot, checked_at):
                 target = (lesson.starts_at + timedelta(days=14)).astimezone(MSK)
                 date_text = target.strftime("%d.%m.%Y %H:%M")
                 print(
                     f"~ {lesson.id}  {date_text}  {clean_text(lesson.section_name)}  "
-                    f"{clean_text(lesson.room_name)}  прогноз (ID прототипа; queue forecast {lesson.id})"
+                    f"{clean_text(lesson.room_name)}  Занято: —/—  прогноз (ID прототипа; queue forecast {lesson.id})"
                 )
         else:
             lesson = next((x for x in agent.snapshot if x.id == args.id), None)

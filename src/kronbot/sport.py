@@ -51,7 +51,7 @@ class Lesson:
     starts_at: datetime
     section_level: int
     type_id: int
-    available: int
+    available: int | None
     signed: bool
     intersection: bool
     can_sign_in: bool
@@ -63,6 +63,22 @@ class Lesson:
     teacher_isu: int | None = None
     teacher_name: str = ""
     ends_at: datetime | None = None
+    capacity: int | None = None
+
+    @property
+    def occupied(self) -> int | None:
+        """Число занятых мест, если свободные и вместимость известны."""
+        if (type(self.capacity) is not int or type(self.available) is not int
+                or not 0 <= self.available <= self.capacity):
+            return None
+        return self.capacity - self.available
+
+
+def is_bookable(lesson: Lesson, now: float) -> bool:
+    """Разрешена ли запись на реальное занятие по свежему расписанию."""
+    return (lesson.starts_at.timestamp() > now and lesson.section_level == 1
+            and lesson.type_id != 1 and type(lesson.available) is int
+            and lesson.available > 0 and lesson.can_sign_in and not lesson.signed)
 
 
 def forecast_identity(lesson):
@@ -137,12 +153,16 @@ def _lesson(raw):
         if not isinstance(raw, dict):
             return None
         ident = raw["id"]
-        level, typ, available = raw["section_level"], raw["type_id"], raw["available"]
+        level, typ = raw["section_level"], raw["type_id"]
+        free, limit = raw.get("available"), raw.get("limit")
+        capacity = limit if type(limit) is int and limit >= 0 else None
+        available = (free if capacity is not None
+                     and type(free) is int and 0 <= free <= capacity else None)
         signed, permitted = raw["signed"], raw["can_sign_in"]["can_sign_in"]
         starts = datetime.fromisoformat(raw["date"])
         if (not _positive_id(ident) or type(level) is not int or type(typ) is not int
-                or type(available) is not int or available < 0 or type(signed) is not bool
-                or type(permitted) is not bool or starts.utcoffset() is None):
+                or type(signed) is not bool or type(permitted) is not bool
+                or starts.utcoffset() is None):
             return None
         section, room = raw.get("section_name", ""), raw.get("room_name", "")
         section = section if isinstance(section, str) else ""
@@ -174,6 +194,7 @@ def _lesson(raw):
             teacher_isu=raw.get("teacher_isu") if _positive_id(raw.get("teacher_isu")) else None,
             teacher_name=clean_text(raw["teacher_fio"]) if isinstance(raw.get("teacher_fio"), str) else "",
             ends_at=ends_at,
+            capacity=capacity,
         )
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
